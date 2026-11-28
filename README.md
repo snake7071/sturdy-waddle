@@ -1,6 +1,6 @@
-# FenBeta0
+# Companion
 
-> **Autonomous AI Desktop Companion** built on **Tauri v2**, **React 19**, and **Rust**. Features multi-provider AI support (**Google Gemini** + **DeepSeek**), multimodal on-demand vision screen capture, dynamic function calling, local SQLite long-term memory, and an extensible native OS controller.
+> **Autonomous AI Desktop Companion** — a transparent, always-on-top desktop mascot with a multi-provider AI brain, on-demand screen vision, dynamic tool calling, local SQLite long-term memory, an extensible cross-platform OS controller, and an SAO-style screen annotation overlay. Built on **Tauri v2**, **React 19**, and **Rust**.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8DB.svg?logo=tauri&logoColor=white)](https://tauri.app)
@@ -8,64 +8,150 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.0-3178C6.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-DEA584.svg?logo=rust&logoColor=black)](https://www.rust-lang.org)
 [![SQLite](https://img.shields.io/badge/Database-SQLite-003B57.svg?logo=sqlite&logoColor=white)](https://sqlite.org)
+[![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-38BDF8.svg?logo=tailwindcss&logoColor=white)](https://tailwindcss.com)
+[![Vite](https://img.shields.io/badge/Vite-8-646CFF.svg?logo=vite&logoColor=white)](https://vite.dev)
+
+---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Key Features](#key-features)
+  - [Desktop Mascot & Avatars](#1-desktop-mascot--avatars)
+  - [Multi-Provider AI Brain & On-Demand Vision](#2-multi-provider-ai-brain--on-demand-vision)
+  - [Tool / Function Calling](#3-tool--function-calling)
+  - [Screen Annotation Overlay](#4-screen-annotation-overlay)
+  - [Native OS Controller (`Hands`)](#5-native-os-controller-hands)
+  - [Long-Term Memory](#6-long-term-memory)
+  - [Dashboard](#7-dashboard)
+  - [Husk Mode IPC](#8-husk-mode-ipc)
+  - [Security, Permissions & Privacy](#9-security-permissions--privacy)
+- [System Architecture](#system-architecture)
+- [Application Windows](#application-windows)
+- [Repository Structure](#repository-structure)
+- [Prerequisites & System Dependencies](#prerequisites--system-dependencies)
+- [Getting Started](#getting-started)
+- [AI Provider Configuration](#ai-provider-configuration)
+- [Permission Modes](#permission-modes)
+- [Screen Annotations Reference](#screen-annotations-reference)
+- [Husk Mode IPC Protocol](#husk-mode-ipc-protocol)
+- [Hotkeys & System Tray](#hotkeys--system-tray)
+- [Long-Term Memory Schema](#long-term-memory-schema)
+- [Configuration Storage](#configuration-storage)
+- [Testing & Verification](#testing--verification)
+- [CI / CD](#ci--cd)
+- [License](#license)
+
+---
+
+## Overview
+
+Companion is a single Tauri application that runs **three webview windows** on top of one Rust core:
+
+| Window label | URL query | Purpose |
+| --- | --- | --- |
+| `mascot` | `?window=mascot` | Transparent, frameless, always-on-top desktop pet with chat, history, and the action rail. |
+| `dashboard` | `?window=dashboard` | Settings, avatars, memory explorer, and Husk log stream. Hidden on startup. |
+| `overlay` | `?window=overlay` | Fullscreen, click-through screen used to render SAO-style vector annotations. Hidden until needed. |
+
+The mascot accepts natural-language commands (Russian and English are both handled by the LLM), streams replies into a speech bubble, and can act on the desktop — open apps and URLs, run terminal commands, take and analyze screenshots, and draw visual highlights directly on the screen.
 
 ---
 
 ## Key Features
 
-### 1. Interactive Desktop Mascot
-- **Transparent Desktop Overlay**: Borderless, frameless, always-on-top window (`alwaysOnTop`), supporting transparency and dynamic click-through.
-- **Physics & Window Interactions**: Drag-and-drop mechanics, edge gravity, falling animations, and window perching (`perch` on top of active application windows).
-- **Sprite Animation Engine**:
-  - Full emotional state support: `idle`, `talking`, `happy`, `thinking`, `confused`, `surprised`, `angry`, and `sad`.
-  - Realistic blinking, eye tracking, and smooth mouth-flap speech articulation without jitter or animation acceleration glitches.
-  - Speech bubbles with typewriter-style streaming tokens.
-- **Modular Custom Avatars**: Extensible avatar system configured via JSON manifests (`AvatarManager`) or custom multi-sprite uploads.
+### 1. Desktop Mascot & Avatars
+
+- **Transparent overlay window**: borderless, frameless, always-on-top, with dynamic click-through.
+- **Physics & window interactions**: native drag via `startDragging`, window perching on the active/focused window, and animated sprite states.
+- **Sprite state machine** (`AvatarStateMachine`): `idle`, `talking`, `working`, `error`, `needs_approval`, `glitch`, `perched`, and `dragging`, with a subscription API that drives the UI.
+- **Speech bubble**: typewriter-style streaming tokens, an adaptive "talking" animation duration, a close button, and inline `Allow` / `Deny` approval actions.
+- **Control rail**: a right-click on the mascot toggles the vertical action rail (chat, history, perch, dashboard, minimize-to-tray). It auto-hides while idle.
+- **Avatars** (`AvatarManager`):
+  - Two built-in avatars: an animated GIF mascot and a procedural SVG "Aoi" anime companion with per-state expressions (idle/talking/working/error/needs_approval/glitch).
+  - Custom avatars: upload a single image/GIF or a 4-sprite set (`idle`, `talking`, `working`, `error`) with automatic slot detection from filenames.
+  - Large assets are persisted in **IndexedDB** (`companion_avatars_db`); lightweight metadata is cached in `localStorage`.
 
 ### 2. Multi-Provider AI Brain & On-Demand Vision
-- **Unified Brain Facade (`UnifiedBrain`)**: Seamlessly hot-swap between AI providers at runtime across all application windows via Tauri event bus:
-  - **Google Gemini**: Supports `gemini-3.5-flash`, `gemini-3.8-flash`, and `gemini-3.1-flash-lite`, complete with configurable reasoning thinking budgets.
-  - **DeepSeek**: Direct OpenAI-compatible SSE streaming (`https://api.deepseek.com` with customizable Base URL for reverse proxies/gateways), supporting `deepseek-chat` (V3) and `deepseek-reasoner` (R1 CoT).
-- **On-Demand Vision (Screen Capture)**:
-  - Cross-platform native Rust screen capture using `xcap` and `image` crates.
-  - Automatically captures primary display or active monitor, downscales to 1080p, compresses to JPEG (quality ~70%), and encodes to Base64.
-  - Multimodal prompt delivery supported on both Google Gemini and DeepSeek.
-  - Toggleable Vision Mode button directly in the mascot chat drawer with auto-untoggle after sending.
-- **Bi-directional Tool / Function Calling**:
-  - Launch installed applications (`launch_app`).
-  - Open web links in the default browser (`open_url`).
-  - Execute commands in persistent terminal windows (`execute_shell`).
-  - Window perching (`window_perch`), screen snapshot capture (`capture_screen`), and countdown timers (`set_timer`).
-  - On-screen vector annotations (`draw_on_screen`, `clear_screen_annotations`): the companion draws SAO-style HUD highlights, arrows, framing boxes and freehand doodles directly onto a transparent, click-through fullscreen overlay with normalized 0-1000 coordinates.
 
-### 3. Native OS Controller (`Hands` & `PlatformAdapter`)
-- **`PlatformAdapter` Architecture**: Extensible cross-platform abstraction layer for OS automation without hardcoded distribution paths.
-- **Dynamic Application Indexer (`AppIndexer`)**:
-  - Scans system and user XDG desktop entry paths (`/usr/share/applications`, `~/.local/share/applications`, Flatpak).
-  - Parses `.desktop` files: localized names (`Name`, `Name[ru]`), categories, keywords, and executable strings (cleaning `%u`, `%F` placeholders).
-  - Stores entries in SQLite for sub-millisecond keyword and fuzzy lookup without compiled-in slang lists.
-  - Spawns apps via system `gtk-launch` with robust binary fallback and process detachment (`setsid` / `process_group`).
-- **Persistent Terminal Execution**:
-  - Auto-detects installed terminal emulators (`$TERMINAL`, `kitty`, `alacritty`, `wezterm`, `ghostty`, `gnome-terminal`, `konsole`, `xfce4-terminal`, `foot`, `xterm`).
-  - **Non-closing console**: Keeps the terminal session open after commands finish (`--hold` or interactive `$SHELL` wrapper), so scans like `nmap` or `ping` remain visible and interactive.
-- **Secure URL Dispatch**: Protocol validation (`http://`, `https://`) dispatched through `tauri-plugin-opener` / `xdg-open`.
+- **Unified brain facade** (`UnifiedBrain`): hot-swaps between providers at runtime across all windows via the Tauri event bus (`ai-settings-changed`, `permission-mode-changed`) and `localStorage`.
+  - **Google Gemini** (`@google/genai`): `gemini-3.5-flash` (default), `gemini-3.8-flash`, and `gemini-3.1-flash-lite`, with a configurable thinking budget (`0` / `1024` / `2048`) and automatic fallback to the lite model on primary-model errors.
+  - **DeepSeek** (OpenAI-compatible SSE streaming against a configurable Base URL, default `https://api.deepseek.com`): `deepseek-chat` (DeepSeek-V3, tools + vision) and `deepseek-reasoner` (DeepSeek-R1, streaming `reasoning_content` surfaced as "thinking").
+- **On-demand vision (screen capture)**:
+  - Native Rust capture using `xcap` and `image`: picks the monitor of the focused window, falling back to the primary then the first monitor; downscales the longest edge to 1080p, encodes JPEG (~70% quality), and returns Base64.
+  - Vision Mode toggle in the mascot chat bar, plus **automatic vision detection** for visual queries (e.g. "покажи", "где", "обведи", "что на экране").
+  - Drag-and-drop an image onto the mascot to analyze it.
 
-### 4. Long-Term Memory (LTM)
-- Local embedded **SQLite** database (`companion_memory.db`).
-- Persists user preferences, historical interactions, entity facts, and categorized tags.
-- Background memory compaction and short-term conversation sliding window.
+### 3. Tool / Function Calling
 
-### 5. Companion Dashboard
-- **Settings**:
-  - AI Provider toggle (Google Gemini <-> DeepSeek).
-  - Masked API key inputs with show/hide password toggle and direct portal links (Google AI Studio, DeepSeek Platform).
-  - Model selection dropdowns and optional DeepSeek Base URL override.
-  - **Permission mode** (`safe` / `ask` / `full`) controlling whether shell execution and destructive actions are blocked, require approval, or run autonomously.
-  - **Test Connection**: Instant ping test measuring response latency in milliseconds.
-  - **Save & Apply**: Persists settings and immediately notifies the live mascot window without app restarts.
-- **Avatars**: Avatar catalog, sprite sheet inspector, and animation preview.
-- **Memory Explorer**: Search, inspect, and modify SQLite long-term memory entries.
-- **Husk Logs**: Monitor IPC daemon sockets, state machine transitions, and background events.
+Both providers declare the same logical toolset (Gemini `functionDeclarations` and OpenAI/DeepSeek `tools`). A multi-turn **ReAct loop** (up to 5 tool iterations) feeds tool results back into the model so it can evaluate output and retry with alternative commands.
+
+| Tool | Description |
+| --- | --- |
+| `open_url` | Open a URL in the default browser (protocol-validated). |
+| `launch_app` | Launch an installed app, or the abstract `browser` / `terminal` entities. `terminal` runs the command in a persistent, non-closing console. |
+| `window_perch` | Move the mascot to perch on the focused window. |
+| `capture_screen` | Take a live screenshot and attach it to the next model turn. |
+| `set_timer` | Schedule a desktop reminder spoken by the mascot. |
+| `execute_shell` | Run a shell command on the host and return stdout/stderr (gated by permission mode). |
+| `save_memory` | Persist a fact, preference, rule, or project note into SQLite. |
+| `hide_companion` | Hide the mascot into the system tray. |
+| `draw_on_screen` | Draw SAO-HUD vector annotations on the transparent overlay. |
+| `clear_screen_annotations` | Dismiss all active on-screen annotations. |
+
+In `safe` mode the `execute_shell` tool is removed from the declarations entirely; in `ask` mode it triggers an inline approval prompt in the mascot bubble.
+
+### 4. Screen Annotation Overlay
+
+- A fullscreen, transparent, click-through webview (`overlay` window) renders **SAO (Sword Art Online) HUD-style** vector annotations with glow and drop-shadow filters.
+- **Primitives**: `circle` (targeting reticle), `rect`/`square` (framing boxes), `arrow`, and `freehand` (smooth quadratic-Bézier paths), plus optional callout `label`s.
+- **Normalized coordinates** `0–1000`: `(0,0)` is top-left, `(1000,1000)` bottom-right, `(500,500)` center. Sizes use the same horizontal scale so circles stay round.
+- Annotations fade out after a configurable duration (default 6 s) and can be cleared with `Esc` or a `CLEAR DRAW` pill.
+
+### 5. Native OS Controller (`Hands`)
+
+- **`PlatformAdapter` architecture**: an `OsController` trait implemented for Linux, Windows, and macOS, selected at compile time by a factory.
+- **Dynamic application indexer** (`AppIndexer`):
+  - Linux: scans XDG desktop entry paths (`/usr/share/applications`, `~/.local/share/applications`, Flatpak, `XDG_DATA_DIRS`), parses localized names, keywords, and cleaned `Exec` strings.
+  - Windows: walks Start Menu `.lnk` shortcuts.
+  - macOS: scans `.app` bundles and reads `CFBundleIdentifier` / `CFBundleDisplayName`.
+  - Results are upserted into SQLite for fast fuzzy lookup, with on-the-fly re-indexing for newly installed apps.
+- **Persistent terminal execution**: detects `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator`, or a known terminal (`kitty`, `alacritty`, `foot`, `wezterm`, `konsole`, `gnome-terminal`, `xfce4-terminal`, `mate-terminal`, `xterm`), and keeps the session open after the command finishes.
+- **URL dispatch**: `gio open` / `xdg-open` (Linux), `cmd /c start` (Windows), `open` (macOS).
+
+### 6. Long-Term Memory
+
+- Local embedded **SQLite** (`rusqlite`, bundled) at `companion_memory.db` in the app data directory.
+- Stores user preferences, facts, project notes, dialog summaries, and the installed-app index (see [schema](#long-term-memory-schema)).
+- On each request the brain fetches relevant context via `get_relevant_memory_context` and injects it into the system prompt with strict "obey remembered rules" instructions.
+- A short-term conversation sliding window (20–25 turns) is compacted into a stored summary when it fills up, animating a "Уплотняю память…" glitch on the mascot.
+
+### 7. Dashboard
+
+- **AI Providers** tab: provider toggle, masked API keys with show/hide, model dropdowns, Gemini thinking budget, DeepSeek Base URL, connection ping (latency in ms), user handle, and persona.
+- **Security & permissions**: `safe` / `ask` / `full` mode selector.
+- **Hotkeys**: per-action keyboard capture.
+- **Wayland/HiDPI mascot scaling** (75%–200%).
+- **System context & app indexer**: OS profile and manual index refresh.
+- **Advanced settings**: temperature and max output tokens (collapsible).
+- **Avatars** tab: inventory grid, equipping, and custom sprite/GIF import.
+- **Memory** tab: search, filter by category, add/edit/delete entries.
+- **Husk IPC** tab: live event log from the local socket/pipe.
+
+### 8. Husk Mode IPC
+
+A background async listener exposes a local IPC channel that external tools (build watchers, test runners, other scripts) can write status events to, which the mascot then reacts to:
+
+- **Linux/macOS**: Unix domain socket at `/tmp/mascot-husk.sock`.
+- **Windows**: named pipe at `\\.\pipe\mascot-husk`.
+
+See [Husk Mode IPC Protocol](#husk-mode-ipc-protocol) for the JSON payload.
+
+### 9. Security, Permissions & Privacy
+
+- **Permission modes** gate shell execution and destructive actions (see [Permission Modes](#permission-modes)).
+- **Privacy redaction** (`sanitizer.ts`): before any prompt is sent to an LLM, it is scrubbed of API keys (Google/OpenAI/Anthropic/GitHub/AWS), bearer tokens, JWTs, sensitive environment-variable assignments, database connection strings, SSH private keys, and user home directory paths.
+- **Hyprland integration** (`ensure_hyprland_rules`): on Linux Wayland/Hyprland, the app auto-appends floating/pinned/no-shadow window rules for the mascot, dashboard, and overlay windows, and reloads the config.
 
 ---
 
@@ -73,97 +159,149 @@
 
 ```mermaid
 flowchart TD
-    subgraph Frontend["Frontend (React 19 + TypeScript + Vite)"]
+    subgraph Frontend["Frontend (React 19 + TypeScript + Vite + Tailwind)"]
         MW["MascotWindow (Overlay Mascot)"]
-        DW["DashboardWindow (Control & Settings)"]
+        DW["DashboardWindow (Settings & Control)"]
+        OW["OverlayWindow (Screen Annotation Overlay)"]
         UB["UnifiedBrain (Provider Router)"]
         GB["GeminiBrain (@google/genai)"]
-        DSB["DeepSeekBrain (OpenAI SSE)"]
-        SR["MascotSpriteRenderer (Sprites & Emotes)"]
-        
-        MW --> SR
+        DSB["DeepSeekBrain (OpenAI-compatible SSE)"]
+        SM["AvatarStateMachine + MascotSpriteRenderer"]
+
+        MW --> SM
         MW --> UB
-        DW -->|Tauri Event: ai-settings-changed| UB
+        OW -->|Tauri events: draw-on-screen / clear-screen-annotations| MW
+        DW -->|Tauri events: ai-settings-changed / permission-mode-changed| UB
         UB --> GB
         UB --> DSB
     end
 
     subgraph RustCore["Backend Core (Tauri v2 + Rust)"]
-        IPC["Tauri IPC Commands (src/lib.rs)"]
-        PA["PlatformAdapter (Hands Module)"]
+        IPC["Tauri IPC Commands (lib.rs / ipc)"]
+        HANDS["OsController (Hands: Linux / Windows / macOS)"]
         VIS["Vision Module (xcap + image)"]
-        AI["AppIndexer (XDG Desktop Scanner)"]
-        MS["MemoryStore (rusqlite)"]
-        
-        UB -->|invoke: launch_app / execute_shell| IPC
-        MW -->|invoke: capture_screen_snapshot| IPC
-        IPC --> PA
+        IDX["AppIndexer (XDG / .lnk / .app)"]
+        MEM["MemoryStore (rusqlite / SQLite)"]
+        HUSK["Husk Listener (Unix socket / named pipe)"]
+
+        UB -->|invoke: launch_app / execute_shell / capture_screen / save_memory| IPC
+        MW -->|invoke: capture_screen_snapshot / draw_on_screen| IPC
+        IPC --> HANDS
         IPC --> VIS
-        IPC --> MS
-        PA --> AI
+        IPC --> MEM
+        IPC --> HUSK
+        HANDS --> IDX
     end
 
-    subgraph OS["Operating System (Linux / Desktop)"]
-        TERM["Terminal Emulator (kitty, alacritty, etc.)"]
-        APPS["Target Apps (Telegram, VSCode, Browser)"]
-        DB[(companion_memory.db)]
-        
-        PA -->|Spawn process group (persistent)| TERM
-        PA -->|gtk-launch / exec| APPS
-        MS --> DB
+    subgraph OS["Operating System"]
+        TERM["Terminal Emulator (kitty, alacritty, wt, Terminal.app...)"]
+        APPS["Target Apps (browser, editors, games...)"]
+        DB[("companion_memory.db")]
+        SOCK["/tmp/mascot-husk.sock or \\.\pipe\mascot-husk"]
+
+        HANDS -->|spawn detached process| TERM
+        HANDS -->|gtk-launch / start / open| APPS
+        MEM --> DB
+        HUSK --> SOCK
     end
 ```
+
+### Data flow
+
+1. The user types into the mascot chat bar (or speaks a command).
+2. `UnifiedBrain` routes to the active provider; the prompt is redacted, memory context is fetched from SQLite, and tool declarations are attached according to the permission mode.
+3. The provider streams the response (and thinking tokens) back; `MascotWindow` drives the sprite state machine and speech bubble.
+4. If the model requests a tool call, `MascotWindow` executes it through Tauri IPC into the Rust `OsController`, `Vision`, or `MemoryStore`, then feeds the result back for the next ReAct iteration.
+5. `draw_on_screen` emits an event to the overlay window, which renders and auto-fades the annotation.
+
+---
+
+## Application Windows
+
+The three webviews are configured in `src-tauri/tauri.conf.json`:
+
+- **`mascot`** — `transparent`, `decorations: false`, `alwaysOnTop: true`, `skipTaskbar: true`, resizable (380×520 default, 260×360 min, 800×1000 max).
+- **`dashboard`** — a normal decorated window (1000×720), `visible: false` on startup; closing it hides instead of destroying it.
+- **`overlay`** — `transparent`, `decorations: false`, `alwaysOnTop: true`, `skipTaskbar: true`, `focusable: false`, `visible: false`; shown fullscreen on demand.
+
+The entry router `src/App.tsx` selects the component from the `?window=` query parameter.
 
 ---
 
 ## Repository Structure
 
 ```
-FenBeta0/
-├── public/                 # Static assets, default avatar sprites and icons
-│   └── avatars/            # Avatar sprite sheets and manifest files
-├── src/                    # Frontend source (React 19 + TypeScript)
-│   ├── brain/              # AI Brain logic & providers
-│   │   ├── index.ts        # UnifiedBrain facade & dynamic router
-│   │   ├── gemini.ts       # Google Gemini SDK integration
-│   │   ├── deepseek.ts     # DeepSeek API integration (SSE streaming, CoT, Tools, Vision)
-│   │   ├── tools.ts        # Tool definitions (Gemini & OpenAI function schemas)
-│   │   ├── sanitizer.ts    # Input/Output sanitization
-│   │   └── system_prompt.ts# Dynamic system instructions & environment context
-│   ├── dashboard/          # Control center & settings window (DashboardWindow)
-│   ├── engine/             # Sprite renderer, physics, and avatar manager
-│   ├── mascot/             # Transparent overlay mascot window (MascotWindow)
-│   ├── types/              # Shared TypeScript interfaces & command types
-│   ├── App.tsx             # Multi-window entry router (?window=mascot|dashboard)
-│   └── main.tsx            # React application entrypoint
-├── src-tauri/              # Backend core (Tauri v2 + Rust)
+companion/
+├── public/                     # Static assets (tauri.svg, vite.svg)
+├── skills/
+│   └── system/run-workflow/
+│       └── SKILL.md            # Bundled run-workflow skill
+├── src/                        # Frontend (React 19 + TypeScript)
+│   ├── brain/                  # AI brain & providers
+│   │   ├── index.ts            # UnifiedBrain facade & dynamic provider router
+│   │   ├── provider.ts         # BrainProvider interface & command contracts
+│   │   ├── gemini.ts           # Google Gemini SDK integration
+│   │   ├── deepseek.ts         # DeepSeek API integration (SSE, CoT, tools, vision)
+│   │   ├── tools.ts            # Gemini + OpenAI tool declarations & filtering
+│   │   ├── settings.ts         # Shared advanced generation settings (temperature, tokens)
+│   │   └── sanitizer.ts        # Pre-flight secret/privacy redaction
+│   ├── dashboard/
+│   │   └── DashboardWindow.tsx # Settings, avatars, memory explorer, Husk logs
+│   ├── engine/
+│   │   ├── AvatarStateMachine.ts   # FSM + speech/perch/glitch/error transitions
+│   │   ├── AvatarManager.ts        # Avatar storage (IndexedDB + localStorage)
+│   │   ├── MascotSpriteRenderer.tsx# Sprite/GIF renderer
+│   │   └── MascotCanvas2D.tsx      # Legacy canvas renderer (unused)
+│   ├── mascot/
+│   │   └── MascotWindow.tsx    # Transparent overlay mascot window
+│   ├── overlay/
+│   │   └── OverlayWindow.tsx   # Fullscreen click-through annotation overlay
+│   ├── types/
+│   │   ├── commands.ts         # CompanionCommand union & command contracts
+│   │   ├── annotations.ts      # Annotation shapes & normalization
+│   │   └── avatar.ts           # AvatarManifest schema
+│   ├── App.tsx                 # Multi-window entry router
+│   ├── App.css
+│   ├── main.tsx                # React entrypoint
+│   └── vite-env.d.ts
+├── src-tauri/                  # Backend (Tauri v2 + Rust)
+│   ├── capabilities/
+│   │   └── default.json        # Window/permission capabilities
+│   ├── icons/                  # Application icons
 │   ├── src/
-│   │   ├── brain/          # SQLite MemoryStore implementation
-│   │   ├── hands/          # OS controller (AppIndexer, terminal runner, vision, system profile)
-│   │   │   └── vision.rs   # Cross-platform screen capture (xcap + image)
-│   │   ├── husk/           # Background daemon socket listener (Husk mode)
-│   │   ├── ipc/            # Tauri command IPC dispatchers
-│   │   ├── lib.rs          # App bootstrap, state management & handlers
-│   │   └── main.rs         # Binary entry point
-│   ├── Cargo.toml          # Rust dependencies (tauri, rusqlite, tokio, xcap, image, etc.)
-│   └── tauri.conf.json     # Multi-window & overlay window configuration
-├── package.json            # Node.js dependencies & scripts
-├── vite.config.ts          # Vite build configuration
-└── README.md               # Project documentation
+│   │   ├── brain/mod.rs        # MemoryStore (SQLite) + installed-app index
+│   │   ├── hands/
+│   │   │   ├── mod.rs          # OsController trait + Linux/Windows/macOS impls
+│   │   │   ├── indexer.rs      # AppIndexer (XDG/.lnk/.app scanning)
+│   │   │   ├── system_info.rs  # SystemProfile fingerprint
+│   │   │   └── vision.rs       # Screen capture (xcap + image)
+│   │   ├── husk/mod.rs         # Husk IPC listener (socket/pipe)
+│   │   ├── ipc/mod.rs          # Tauri command handlers & AppState
+│   │   ├── lib.rs              # Bootstrap, tray, shortcuts, overlay, Hyprland rules
+│   │   └── main.rs             # Binary entry point
+│   ├── build.rs
+│   ├── Cargo.toml              # Rust dependencies
+│   └── tauri.conf.json         # Multi-window & bundle configuration
+├── .github/workflows/ci.yml    # Cross-platform CI & release build
+├── package.json
+├── vite.config.ts
+├── tsconfig.json
+└── README.md
 ```
 
 ---
 
-## Prerequisites & Dependencies
+## Prerequisites & System Dependencies
 
-- **Operating System**: Linux (tested on Arch Linux, Ubuntu, Fedora; Wayland & X11 supported)
-- **Node.js**: `>= 18.0.0`
-- **npm**: `>= 9.0.0`
-- **Rust**: `>= 1.80.0` (with `edition = "2024"` support)
+- **Operating system**: Linux (primary, tested on Arch/Ubuntu/Fedora; Wayland & X11), Windows, and macOS are all supported and built in CI.
+- **Node.js**: `>= 18.0.0` (CI uses 20).
+- **npm**: `>= 9.0.0`.
+- **Rust**: a current stable toolchain with `edition = "2024"` support (Rust 1.85+).
 
-### System Libraries (Linux)
+### Linux system libraries
 
-#### Debian / Ubuntu
+The authoritative list comes from `.github/workflows/ci.yml` (Ubuntu 24.04):
+
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   libwebkit2gtk-4.1-dev \
@@ -176,10 +314,21 @@ sudo apt-get update && sudo apt-get install -y \
   libayatana-appindicator3-dev \
   librsvg2-dev \
   libpipewire-0.3-dev \
-  libspa-0.2-dev
+  libspa-0.2-dev \
+  libclang-dev \
+  libxcb1-dev \
+  libxrandr-dev \
+  libdbus-1-dev \
+  libwayland-dev \
+  libegl-dev \
+  libgbm-dev \
+  libdrm-dev
 ```
 
+`libpipewire-0.3-dev` / `libspa-0.2-dev` are required by the `xcap` screen-capture crate; `libxdo-dev` is used for X11 active-window geometry.
+
 #### Arch Linux
+
 ```bash
 sudo pacman -S --needed \
   webkit2gtk-4.1 \
@@ -194,71 +343,188 @@ sudo pacman -S --needed \
 
 ## Getting Started
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/your-username/FenBeta0.git
-cd FenBeta0
-```
+### 1. Install Node dependencies
 
-### 2. Install Node Dependencies
 ```bash
 npm install
 ```
 
-### 3. Run in Development Mode
+### 2. Run in development mode
+
 ```bash
 npm run tauri dev
 ```
-This boots the local Vite dev server (`http://localhost:1420`) and compiles the native Rust backend. The transparent mascot will appear directly on your desktop.
 
-### 4. Build for Production
+This starts the Vite dev server on `http://localhost:1420` and compiles the Rust core. The transparent mascot appears on your desktop; open the dashboard via the tray icon, the mascot's action rail, or `Ctrl+Shift+S`.
+
+### 3. Build for production
+
 ```bash
 npm run tauri build
 ```
-Production binaries and package bundles (`.deb`, `.AppImage`) will be generated inside `src-tauri/target/release/bundle/`.
+
+Bundles (`.deb`, `.AppImage`, `.msi`, `.exe`, `.dmg`, `.app`) are produced in `src-tauri/target/release/bundle/`.
 
 ---
 
 ## AI Provider Configuration
 
-You can configure API credentials via the graphical Dashboard or with environment variables:
+### Option A: Dashboard (recommended)
 
-### Option A: Via Dashboard (Recommended)
-1. Open the companion Dashboard via the mascot's context menu or keyboard shortcut.
-2. Navigate to **Settings** -> **AI Brain & API Providers**.
-3. Choose your active provider (**Google Gemini** or **DeepSeek**).
-4. Enter your API key:
+1. Open the dashboard (tray icon → **Настройки**, the gear icon in the mascot rail, or `Ctrl+Shift+S`).
+2. Choose the provider: **Google Gemini** or **DeepSeek**.
+3. Enter the API key:
    - [Google AI Studio](https://aistudio.google.com/app/apikey) for Gemini.
    - [DeepSeek Platform](https://platform.deepseek.com/api_keys) for DeepSeek.
-5. Click **Test Connection** for an instant latency ping check.
-6. Click **Save & Apply** — changes take effect immediately across all windows without restarting.
+4. Pick a model (and, for Gemini, a thinking budget; for DeepSeek, optionally a Base URL for a reverse proxy/gateway).
+5. Click **PING AI SERVER** to measure latency, then **SAVE & APPLY CHANGES** — settings apply immediately without restarting.
 
-### Option B: Via `.env` File
-Create a `.env` file in the project root:
+### Option B: Environment variables (fallback)
+
+The brain resolves API keys with this priority: `localStorage` → `import.meta.env` (`VITE_*`). Create a `.env` file in the project root to provide fallback keys:
+
 ```env
-# Google Gemini API Key
-VITE_GEMINI_API_KEY="AIzaSy..."
+# Google Gemini API Key (fallback)
+VITE_GEMINI_API_KEY=
 
-# DeepSeek API Key
-VITE_DEEPSEEK_API_KEY="sk-..."
+# DeepSeek API Key (fallback)
+VITE_DEEPSEEK_API_KEY=
 ```
+
+`.env` is git-ignored.
+
+---
+
+## Permission Modes
+
+| Mode | Behavior |
+| --- | --- |
+| `safe` | Harmless tools (`launch_app`, `open_url`, `save_memory`, `window_perch`, `set_timer`, `capture_screen`, `draw_on_screen`, `hide_companion`) run automatically. `execute_shell` is removed from the tool declarations and shell execution is blocked at both the frontend and Rust layers. |
+| `ask` (default) | Harmless tools run automatically; `execute_shell` and destructive actions show an `Allow` / `Deny` approval prompt in the mascot bubble before running. |
+| `full` | Everything — including shell commands — runs autonomously without confirmation. The dashboard flags this mode as high-risk. |
+
+The mode is stored in `localStorage` (`companion_permission_mode`), synced to the Rust backend via `set_permission_mode`, and broadcast to all windows via the `permission-mode-changed` event.
+
+---
+
+## Screen Annotations Reference
+
+The `draw_on_screen` tool accepts a `shapes` array with normalized `0–1000` coordinates, where `(0,0)` is the top-left corner and `(1000,1000)` is the bottom-right. Sizes use the same horizontal scale as `x`, so circles render round regardless of aspect ratio.
+
+| Primitive | Key fields |
+| --- | --- |
+| `circle` | `x`, `y` (center), `radius` |
+| `rect` | `x`, `y` (top-left), `width`, `height` |
+| `square` / `box` | `x`, `y` (center), `size` (single side) |
+| `arrow` | `startX`, `startY`, `endX`, `endY` |
+| `freehand` | `points: [{ x, y }, ...]` |
+
+All shapes accept optional `color` (presets: `#EBA821` amber, `#D94848` crimson, `#2E9E6B` emerald, `#00D2FF` cyan) and `label`. A batch fades out after `durationSeconds` (default 6).
+
+Inputs from the LLM are normalized defensively (`normalizeDrawOnScreenPayload`): synonym types (`square`/`box` → square, `pointer`/`line` → arrow, `path`/`doodle` → freehand), flat single-shape arguments, double-wrapped payloads, and JSON-stringified shapes are all handled.
+
+---
+
+## Husk Mode IPC Protocol
+
+External processes write newline-delimited JSON to the socket/pipe. Each line is parsed as:
+
+```json
+{
+  "state": "busy | error | needs_approval | done | idle",
+  "action": "building",
+  "message": "Running cargo test...",
+  "source": "cargo",
+  "timestamp": 1700000000
+}
+```
+
+The mascot maps `busy` → working, `error` → error, `needs_approval` → approval, and `done`/`idle` → idle. A raw non-JSON line is treated as a fallback and classified by simple keyword matching (`fail`/`error`, `confirm`/`approve`, `done`/`pass`).
+
+Example (Linux):
+
+```bash
+echo '{"state":"busy","action":"building","message":"Compiling...","source":"cargo","timestamp":1700000000}' \
+  | socat - UNIX-CONNECT:/tmp/mascot-husk.sock
+```
+
+---
+
+## Hotkeys & System Tray
+
+Default global shortcuts (editable in the dashboard):
+
+| Action | Default shortcut |
+| --- | --- |
+| Toggle mascot | `Ctrl+Shift+H` |
+| Open dashboard | `Ctrl+Shift+S` |
+| Toggle history | `Ctrl+Shift+L` |
+| Quit | `Ctrl+Shift+Q` |
+
+The system tray provides **Показать / Скрыть компаньона**, **Настройки**, and **Выход**; a left-click on the tray icon toggles the mascot.
+
+---
+
+## Long-Term Memory Schema
+
+SQLite database `companion_memory.db` (app data directory), created by `MemoryStore::new`:
+
+| Table | Purpose |
+| --- | --- |
+| `memories` | Unified master store (`key` unique, `category`, `content`, `tags` JSON, `updated_at`). |
+| `user_profile` | Synced from `preference`/`profile` categories. |
+| `facts` | Synced from `fact` category. |
+| `project_notes` | Synced from `project` category. |
+| `installed_apps` | XDG/`.lnk`/`.app` index (`id`, `display_name`, `exec_cmd`, `keywords`, `icon`, `desktop_file_path`). |
+
+Categories in use: `preference`, `profile`, `fact`, `project`, `summary` (compaction output), and `system` (index timestamp). `get_relevant_context` always includes recent preferences/rules and keyword-matches facts for the current query.
+
+---
+
+## Configuration Storage
+
+Runtime settings live in `localStorage` (the Rust core stores only the memory database and app index):
+
+| Key | Meaning |
+| --- | --- |
+| `ai_provider` | `gemini` \| `deepseek` |
+| `gemini_api_key` / `deepseek_api_key` | Provider API keys (with `VITE_*` env fallback) |
+| `gemini_model_name` / `deepseek_model_name` | Selected model |
+| `gemini_thinking_budget` | Gemini CoT thinking budget |
+| `deepseek_base_url` | DeepSeek API base URL |
+| `companion_user_name` | User handle used in the system prompt |
+| `companion_persona` | Custom character/persona (empty = memory-driven) |
+| `companion_permission_mode` | `safe` \| `ask` \| `full` |
+| `companion_shortcuts` | JSON map of global shortcuts |
+| `companion_mascot_scale` | Mascot scale (0.5–3.0) |
+| `companion_temperature` / `companion_max_output_tokens` | Advanced generation settings |
+| `companion_chat_history` | Recent chat turns (sliding window) |
+| `installed_avatars` / `active_avatar_id` | Avatar metadata cache (full assets in IndexedDB) |
 
 ---
 
 ## Testing & Verification
 
-Run the TypeScript type check and frontend production build:
+Type-check and build the frontend:
+
 ```bash
 npm run build
 ```
 
-Run Rust core unit tests (application indexer, terminal detection, system profile, vision):
+Run the Rust core unit tests (memory store, OS controllers, permission modes, indexer, system profile, shortcut parsing):
+
 ```bash
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 ---
 
+## CI / CD
+
+`.github/workflows/ci.yml` builds on push/PR to `main`, tags `v*`, and manual dispatch, across a matrix of `ubuntu-24.04` (x86_64), `windows-latest` (x86_64), and `macos-latest` (aarch64). It installs Linux system dependencies, builds the frontend, runs Rust tests (non-fatal), builds the Tauri bundle via `tauri-action`, and uploads artifacts and a draft release.
+
+---
+
 ## License
 
-FenBeta0 is distributed under the **GNU General Public License v3.0 (GPL-3.0)**. See the [LICENSE](LICENSE) file for details.
+Companion is distributed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for details.
