@@ -37,5 +37,5 @@ export interface BrainProvider {
   clearHistory?(): void;
 
   /** Synchronizes conversational memory with recent messages from chat history */
-  syncHistory?(messages: Array<{ role: "user" | "companion"; text: string }>): void;
+  syncHistory?(messages: Array<{ role: "user" | "companion"; text: string; kind?: "error" }>): void;
 }

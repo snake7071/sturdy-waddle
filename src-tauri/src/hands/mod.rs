@@ -69,6 +69,133 @@ pub struct ExecutionResult {
     pub stderr: String,
 }
 
+// ============================================================================
+// Security policy shared by every platform controller
+// ============================================================================
+
+/// Maximum wall-clock time a single `execute_shell` call may run.
+pub const SHELL_TIMEOUT_SECS: u64 = 60;
+/// Maximum bytes of stdout / stderr (each) returned to the caller (and thus to the LLM).
+pub const SHELL_OUTPUT_LIMIT: usize = 16 * 1024;
+
+const TERMINAL_ALIASES: &[&str] = &["terminal", "console", "терминал", "консоль"];
+const BROWSER_ALIASES: &[&str] = &["browser", "браузер"];
+
+pub fn is_terminal_alias(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    TERMINAL_ALIASES.contains(&lower.as_str())
+}
+
+pub fn is_browser_alias(app_name: &str) -> bool {
+    let lower = app_name.trim().to_lowercase();
+    BROWSER_ALIASES.contains(&lower.as_str())
+}
+
+/// Hard, backend-side gate for `launch_app`. The frontend asks the user for approval in
+/// `ask` mode; this function guarantees that `safe` mode can never be bypassed by routing
+/// a shell command through the terminal or by passing arbitrary arguments to a binary.
+pub fn check_launch_policy(mode: PermissionMode, app_name: &str, args: &[String]) -> Result<(), String> {
+    if mode != PermissionMode::Safe {
+        return Ok(());
+    }
+    let has_args = args.iter().any(|a| !a.trim().is_empty());
+    if has_args && is_terminal_alias(app_name) {
+        return Err("Permission denied: running commands in a terminal is disabled in 'safe' permission mode.".into());
+    }
+    if has_args && !is_browser_alias(app_name) {
+        return Err("Permission denied: launching applications with arguments is disabled in 'safe' permission mode.".into());
+    }
+    Ok(())
+}
+
+/// Whether launch_app may fall back to running an arbitrary binary that is not in the
+/// desktop application index (e.g. something found only in $PATH such as `reboot`).
+pub fn allows_unindexed_launch(mode: PermissionMode) -> bool {
+    mode == PermissionMode::Full
+}
+
+/// Validates a URL for `open_url`. Web and mail links are always allowed; `file://` (which can
+/// open/execute local files through the desktop handler) requires 'full' mode; anything else
+/// (custom protocol handlers, `javascript:` …) is rejected. Scheme-less input gets `https://`.
+pub fn normalize_url(url: &str, mode: PermissionMode) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty URL".into());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("Invalid URL (contains whitespace): '{}'", trimmed));
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return Ok(trimmed.to_string());
+    }
+    if lower.starts_with("file://") {
+        if mode == PermissionMode::Full {
+            return Ok(trimmed.to_string());
+        }
+        return Err("Opening file:// URLs requires 'full' permission mode.".into());
+    }
+    // "scheme:" prefix that is not one of the above (but not "host:port")
+    if let Some(idx) = lower.find(':') {
+        let scheme = &lower[..idx];
+        let after = &lower[idx + 1..];
+        let looks_like_port = after.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if !looks_like_port && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
+            return Err(format!("URL scheme '{}:' is not allowed", scheme));
+        }
+    }
+    Ok(format!("https://{}", trimmed))
+}
+
+fn truncate_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= SHELL_OUTPUT_LIMIT {
+        return text.into_owned();
+    }
+    let mut cut = SHELL_OUTPUT_LIMIT;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n… [output truncated: {} of {} bytes shown]",
+        &text[..cut],
+        cut,
+        text.len()
+    )
+}
+
+/// Runs a prepared shell command asynchronously with a timeout and bounded output.
+pub async fn run_shell_with_limits(mut cmd: tokio::process::Command) -> Result<ExecutionResult, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let child = cmd.spawn().map_err(|e| format!("Failed to execute shell: {}", e))?;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(SHELL_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => Ok(ExecutionResult {
+            success: output.status.success(),
+            stdout: truncate_output(&output.stdout),
+            stderr: truncate_output(&output.stderr),
+        }),
+        Ok(Err(e)) => Err(format!("Failed to execute shell: {}", e)),
+        Err(_) => Ok(ExecutionResult {
+            success: false,
+            stdout: String::new(),
+            stderr: format!("Command timed out after {}s and was killed.", SHELL_TIMEOUT_SECS),
+        }),
+    }
+}
+
+fn safe_mode_shell_denied() -> ExecutionResult {
+    ExecutionResult {
+        success: false,
+        stdout: String::new(),
+        stderr: "Permission denied: Shell execution is disabled in 'safe' permission mode.".to_string(),
+    }
+}
+
 /// Unified Cross-Platform Operating System Controller ("The Hands")
 ///
 /// Implements high-level desktop control across Linux (XDG / Wayland / X11),
@@ -317,16 +444,7 @@ impl OsController for LinuxOsController {
     }
 
     async fn open_url(&self, url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
-        let target = if !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-            && !trimmed.starts_with("file://")
-            && !trimmed.starts_with("about:")
-        {
-            format!("https://{}", trimmed)
-        } else {
-            trimmed.to_string()
-        };
+        let target = normalize_url(url, self.get_permission_mode())?;
 
         // Try gio open (GNOME / modern Linux standard) then xdg-open
         if Command::new("gio")
@@ -383,10 +501,11 @@ impl OsController for LinuxOsController {
 
     async fn launch_app(&self, app_name: &str, args: &[String]) -> Result<(), String> {
         let clean = app_name.trim();
-        let lower = clean.to_lowercase();
+        let mode = self.get_permission_mode();
+        check_launch_policy(mode, clean, args)?;
 
         // 1. Abstract System Entities handled through OS defaults
-        if lower == "terminal" || lower == "консоль" || lower == "терминал" {
+        if is_terminal_alias(clean) {
             let cmd = if args.is_empty() {
                 None
             } else {
@@ -395,7 +514,7 @@ impl OsController for LinuxOsController {
             return self.open_terminal(cmd.as_deref()).await;
         }
 
-        if lower == "browser" || lower == "браузер" {
+        if is_browser_alias(clean) {
             let url = args.first().map(|s| s.as_str()).unwrap_or("https://duckduckgo.com");
             return self.open_url(url).await;
         }
@@ -449,33 +568,25 @@ impl OsController for LinuxOsController {
             }
         }
 
-        // 4. Fallback: check binary in system PATH via `which`
+        // 4. Fallback: binary found only in $PATH. Such a binary is not a desktop application
+        //    (it could be `reboot`, `rm`, an interpreter…), so it is only allowed in 'full' mode.
+        //    There is deliberately no `sh -c` fallback: app names and args are never shell-parsed.
+        if !allows_unindexed_launch(mode) {
+            return Err(format!(
+                "'{}' was not found among installed desktop applications. Running arbitrary binaries requires 'full' permission mode (use execute_shell instead, which asks the user).",
+                clean
+            ));
+        }
         if let Ok(out) = Command::new("which").arg(clean).output() {
             if out.status.success() {
                 let bin_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !bin_path.is_empty() && Self::spawn_detached(&bin_path, args).is_ok() {
-                    return Ok(());
+                if !bin_path.is_empty() {
+                    return Self::spawn_detached(&bin_path, args);
                 }
             }
         }
 
-        // 5. Final detached shell execution fallback
-        let full_cmd = if args.is_empty() {
-            clean.to_string()
-        } else {
-            format!("{} {}", clean, args.join(" "))
-        };
-
-        Command::new("sh")
-            .arg("-c")
-            .arg(format!("{} &", full_cmd))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Failed to launch '{}': {}", app_name, e))?;
-
-        Ok(())
+        Err(format!("Application '{}' not found", clean))
     }
 
     fn set_permission_mode(&self, mode: PermissionMode) {
@@ -493,26 +604,15 @@ impl OsController for LinuxOsController {
 
     async fn execute_shell(&self, command_str: &str, cwd: Option<&str>) -> Result<ExecutionResult, String> {
         if self.get_permission_mode() == PermissionMode::Safe {
-            return Ok(ExecutionResult {
-                success: false,
-                stdout: String::new(),
-                stderr: "Permission denied: Shell execution is disabled in 'safe' permission mode.".to_string(),
-            });
+            return Ok(safe_mode_shell_denied());
         }
 
-        let mut cmd = Command::new("sh");
+        let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg(command_str);
-
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-
-        let output = cmd.output().map_err(|e| format!("Failed to execute shell: {}", e))?;
-        Ok(ExecutionResult {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        run_shell_with_limits(cmd).await
     }
 }
 
@@ -563,16 +663,18 @@ impl OsController for WindowsOsController {
     }
 
     async fn open_url(&self, url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "start", "", trimmed]);
+        // rundll32 hands the URL to the default protocol handler without cmd.exe parsing,
+        // so characters such as `&` or `|` in the URL cannot inject commands.
+        let target = normalize_url(url, self.get_permission_mode())?;
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", &target]);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
         cmd.spawn()
-            .map_err(|e| format!("Failed to open URL via Windows start: {}", e))?;
+            .map_err(|e| format!("Failed to open URL on Windows: {}", e))?;
         Ok(())
     }
 
@@ -617,15 +719,16 @@ impl OsController for WindowsOsController {
 
     async fn launch_app(&self, app_name: &str, args: &[String]) -> Result<(), String> {
         let clean = app_name.trim();
-        let lower = clean.to_lowercase();
+        let mode = self.get_permission_mode();
+        check_launch_policy(mode, clean, args)?;
 
         // 1. Abstract System Entities handled through OS defaults
-        if lower == "terminal" || lower == "console" || lower == "терминал" || lower == "консоль" {
+        if is_terminal_alias(clean) {
             let cmd = if args.is_empty() { None } else { Some(args.join(" ")) };
             return self.open_terminal(cmd.as_deref()).await;
         }
 
-        if lower == "browser" || lower == "браузер" {
+        if is_browser_alias(clean) {
             let url = args.first().map(|s| s.as_str()).unwrap_or("https://duckduckgo.com");
             return self.open_url(url).await;
         }
@@ -648,7 +751,14 @@ impl OsController for WindowsOsController {
             }
         }
 
-        // 3. Fallback: direct start command with application name/executable
+        // 3. Fallback: direct start command with application name/executable.
+        //    `cmd /c start` is shell-parsed, so it is only allowed in 'full' mode.
+        if !allows_unindexed_launch(mode) {
+            return Err(format!(
+                "'{}' was not found among installed applications. Running arbitrary programs requires 'full' permission mode.",
+                clean
+            ));
+        }
         let mut cmd = Command::new("cmd");
         cmd.args(["/c", "start", "", clean]);
         cmd.args(args);
@@ -663,29 +773,19 @@ impl OsController for WindowsOsController {
 
     async fn execute_shell(&self, command_str: &str, cwd: Option<&str>) -> Result<ExecutionResult, String> {
         if self.get_permission_mode() == PermissionMode::Safe {
-            return Ok(ExecutionResult {
-                success: false,
-                stdout: String::new(),
-                stderr: "Permission denied: Shell execution is disabled in 'safe' permission mode.".to_string(),
-            });
+            return Ok(safe_mode_shell_denied());
         }
 
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = tokio::process::Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-Command", command_str]);
         #[cfg(target_os = "windows")]
         {
-            use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let output = cmd.output().map_err(|e| format!("Shell execution error: {}", e))?;
-        Ok(ExecutionResult {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        run_shell_with_limits(cmd).await
     }
 }
 
@@ -770,9 +870,9 @@ impl OsController for MacOsController {
     }
 
     async fn open_url(&self, url: &str) -> Result<(), String> {
-        let trimmed = url.trim();
+        let target = normalize_url(url, self.get_permission_mode())?;
         Command::new("open")
-            .arg(trimmed)
+            .arg(&target)
             .spawn()
             .map_err(|e| format!("Failed to open URL via open: {}", e))?;
         Ok(())
@@ -806,14 +906,14 @@ impl OsController for MacOsController {
 
     async fn launch_app(&self, app_name: &str, args: &[String]) -> Result<(), String> {
         let clean = app_name.trim();
-        let lower = clean.to_lowercase();
+        check_launch_policy(self.get_permission_mode(), clean, args)?;
 
-        if lower == "terminal" || lower == "console" || lower == "терминал" || lower == "консоль" {
+        if is_terminal_alias(clean) {
             let cmd = if args.is_empty() { None } else { Some(args.join(" ")) };
             return self.open_terminal(cmd.as_deref()).await;
         }
 
-        if lower == "browser" || lower == "браузер" {
+        if is_browser_alias(clean) {
             let url = args.first().map(|s| s.as_str()).unwrap_or("https://duckduckgo.com");
             return self.open_url(url).await;
         }
@@ -860,24 +960,15 @@ impl OsController for MacOsController {
 
     async fn execute_shell(&self, command_str: &str, cwd: Option<&str>) -> Result<ExecutionResult, String> {
         if self.get_permission_mode() == PermissionMode::Safe {
-            return Ok(ExecutionResult {
-                success: false,
-                stdout: String::new(),
-                stderr: "Permission denied: Shell execution is disabled in 'safe' permission mode.".to_string(),
-            });
+            return Ok(safe_mode_shell_denied());
         }
 
-        let mut cmd = Command::new("zsh");
+        let mut cmd = tokio::process::Command::new("zsh");
         cmd.arg("-c").arg(command_str);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let output = cmd.output().map_err(|e| format!("Shell execution error: {}", e))?;
-        Ok(ExecutionResult {
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        run_shell_with_limits(cmd).await
     }
 }
 
@@ -935,6 +1026,62 @@ mod tests {
         let res_full = ctrl.execute_shell("echo 'hello world'", None).await.unwrap();
         assert!(res_full.success);
         assert_eq!(res_full.stdout.trim(), "hello world");
+    }
+
+    #[test]
+    fn test_normalize_url() {
+        assert_eq!(normalize_url("youtube.com", PermissionMode::Ask).unwrap(), "https://youtube.com");
+        assert_eq!(normalize_url("localhost:3000", PermissionMode::Ask).unwrap(), "https://localhost:3000");
+        assert!(normalize_url("https://a.com/?x=1&y=2", PermissionMode::Safe).is_ok());
+        assert!(normalize_url("file:///etc/passwd", PermissionMode::Ask).is_err());
+        assert!(normalize_url("file:///tmp/x", PermissionMode::Full).is_ok());
+        assert!(normalize_url("javascript:alert(1)", PermissionMode::Full).is_err());
+        assert!(normalize_url("https://a.com & calc", PermissionMode::Full).is_err());
+    }
+
+    #[test]
+    fn test_launch_policy_blocks_terminal_commands_in_safe_mode() {
+        let cmd = vec!["rm -rf ~".to_string()];
+        assert!(check_launch_policy(PermissionMode::Safe, "terminal", &cmd).is_err());
+        assert!(check_launch_policy(PermissionMode::Safe, "Терминал", &cmd).is_err());
+        assert!(check_launch_policy(PermissionMode::Safe, "bash", &["-c".into(), "id".into()]).is_err());
+        // Plain launches and browser URLs remain allowed in safe mode
+        assert!(check_launch_policy(PermissionMode::Safe, "terminal", &[]).is_ok());
+        assert!(check_launch_policy(PermissionMode::Safe, "firefox", &[]).is_ok());
+        assert!(check_launch_policy(PermissionMode::Safe, "browser", &["https://example.com".into()]).is_ok());
+        // Ask / Full defer to the frontend approval flow
+        assert!(check_launch_policy(PermissionMode::Ask, "terminal", &cmd).is_ok());
+        assert!(check_launch_policy(PermissionMode::Full, "terminal", &cmd).is_ok());
+        assert!(!allows_unindexed_launch(PermissionMode::Ask));
+        assert!(allows_unindexed_launch(PermissionMode::Full));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_linux_launch_app_has_no_shell_fallback() {
+        let store = Arc::new(MemoryStore::new(":memory:").expect("sqlite in-memory"));
+        let ctrl = LinuxOsController::new(store);
+        ctrl.set_permission_mode(PermissionMode::Ask);
+        let marker = std::env::temp_dir().join("companion_launch_injection_marker");
+        let _ = std::fs::remove_file(&marker);
+        let res = ctrl
+            .launch_app(&format!("definitely-not-an-app; touch {}", marker.display()), &[])
+            .await;
+        assert!(res.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!marker.exists(), "app name must never be interpreted by a shell");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_shell_output_is_truncated() {
+        let store = Arc::new(MemoryStore::new(":memory:").expect("sqlite in-memory"));
+        let ctrl = LinuxOsController::new(store);
+        ctrl.set_permission_mode(PermissionMode::Full);
+        let res = ctrl.execute_shell("head -c 100000 /dev/zero | tr '\\0' a", None).await.unwrap();
+        assert!(res.success);
+        assert!(res.stdout.len() < 20_000);
+        assert!(res.stdout.contains("output truncated"));
     }
 
     #[test]

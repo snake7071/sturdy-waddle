@@ -68,7 +68,7 @@
 - **Tool calling**: 10 инструментов (open_url, launch_app, window_perch, capture_screen, set_timer, execute_shell, save_memory, hide_companion, draw_on_screen, clear_screen_annotations) + ReAct-цикл до 5 итераций.
 - **Экранные аннотации**: SAO-HUD (circle/rect/arrow/freehand + label), нормализованные координаты 0–1000.
 - **OS-контроллер**: трейт `OsController` (Linux/Windows/macOS), `AppIndexer` (XDG/.lnk/.app), терминал, URL-диспетчер.
-- **Память**: SQLite (`rusqlite`) — memories/user_profile/facts/project_notes/installed_apps + retrieval в системный промпт.
+- **Память**: SQLite (`rusqlite`) — memories/installed_apps; поиск по ключевым словам (Unicode, лёгкий стемминг) и инъекция в системный промпт как данных о пользователе.
 - **Security**: режимы safe/ask/full, редиакция секретов (`sanitizer.ts`).
 - **Husk IPC**: Unix-сокет `/tmp/mascot-husk.sock` / Windows pipe `\\.\pipe\mascot-husk`.
 - **Хоткеи**: Ctrl+Shift+H/S/L/Q; системный трей.
@@ -133,7 +133,7 @@
 - **Чистая архитектура**: `UnifiedBrain` / `OsController` / `MemoryStore` — легко добавлять провайдеров и платформы.
 - **Простая модель разрешений** safe/ask/full — прозрачнее гранулярных тумблеров Capri.
 - **Проактивная редиакция секретов** (`sanitizer.ts`).
-- **SQLite-память с реальным retrieval** и инъекцией в системный промпт — сильнее «заметочной» памяти конкурентов.
+- **SQLite-память с поиском по ключевым словам** (Unicode, стемминг, ранжирование) и скользящей выжимкой диалога. Это не семантический поиск: эмбеддингов нет, синонимы не находятся.
 - **Открытый код GPL** — в отличие от проприетарной Astra и некоммерческой Capri.
 
 ### Минусы

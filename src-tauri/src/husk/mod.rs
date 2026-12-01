@@ -28,6 +28,12 @@ pub async fn start_husk_listener(app_handle: AppHandle) -> Result<(), Box<dyn st
     }
 
     let listener = UnixListener::bind(socket_path)?;
+    // The path lives in shared /tmp: restrict the socket to the current user so other local
+    // accounts cannot spoof mascot states (e.g. a fake "needs_approval").
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    }
     println!("[HuskMode] Unix Domain Socket active at {}", UNIX_SOCKET_PATH);
 
     loop {

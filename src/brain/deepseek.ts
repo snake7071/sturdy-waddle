@@ -6,19 +6,24 @@
  */
 
 import { sanitizeForLLM } from "./sanitizer";
-import { CompanionCommand, PermissionMode, normalizeDrawOnScreenPayload } from "../types/commands";
+import { CompanionCommand, PermissionMode } from "../types/commands";
 import { getFilteredOpenAITools } from "./tools";
 import { BrainProvider, CommandExecutor, SendPromptResult } from "./provider";
 import { getTemperature, getMaxOutputTokens } from "./settings";
+import {
+  ChatLogMessage,
+  ConversationMemory,
+  SystemProfile,
+  buildSystemPrompt,
+  fallbackReply,
+  fetchMemoryContext,
+  mapFunctionCallToCommand,
+  readStoredPermissionMode,
+  sanitizeToolOutput,
+  unsupportedToolResult,
+} from "./common";
 
-export interface SystemProfile {
-  os_name: string;
-  os_version: string;
-  desktop_env: string;
-  session_type: string;
-  user_name: string;
-  default_shell: string;
-}
+export type { SystemProfile };
 
 export interface DeepSeekMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -99,7 +104,7 @@ export function formatDeepSeekError(err: any): string {
 }
 
 export class DeepSeekBrain implements BrainProvider {
-  private shortTermHistory: DeepSeekMessage[] = [];
+  private memory: ConversationMemory;
   private config: DeepSeekBrainConfig;
   private permissionMode: PermissionMode;
   private onMemoryCompactionGlitch?: (summary: string) => void;
@@ -114,49 +119,17 @@ export class DeepSeekBrain implements BrainProvider {
       maxShortTermHistoryTurns: 20,
       ...config,
     };
-    const storedPermission =
-      typeof window !== "undefined"
-        ? (localStorage.getItem("companion_permission_mode") as PermissionMode)
-        : null;
-    this.permissionMode =
-      config.permissionMode ||
-      (storedPermission === "safe" || storedPermission === "full" ? storedPermission : "ask");
+    this.permissionMode = config.permissionMode || readStoredPermissionMode();
     this.onMemoryCompactionGlitch = onMemoryCompactionGlitch;
-    this.restoreSavedHistory();
+    this.memory = new ConversationMemory(this.config.maxShortTermHistoryTurns || 20);
   }
 
   public clearHistory(): void {
-    this.shortTermHistory = [];
+    this.memory.clear();
   }
 
-  public syncHistory(messages: Array<{ role: "user" | "companion"; text: string }>): void {
-    const turns: DeepSeekMessage[] = [];
-    for (const msg of messages) {
-      if (!msg.text || !msg.text.trim()) continue;
-      const cleanText = msg.text.replace(/^\[Снимок экрана\]\s*/i, "").trim();
-      if (!cleanText) continue;
-      turns.push({
-        role: msg.role === "user" ? "user" : "assistant",
-        content: cleanText,
-      });
-    }
-    this.shortTermHistory = this.sanitizeHistory(turns);
-  }
-
-  private restoreSavedHistory(): void {
-    if (typeof window === "undefined") return;
-    try {
-      const saved = localStorage.getItem("companion_chat_history");
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const maxTurns = this.config.maxShortTermHistoryTurns || 20;
-          this.syncHistory(parsed.slice(-maxTurns));
-        }
-      }
-    } catch (e) {
-      console.warn("[DeepSeekBrain] Failed to restore saved chat history:", e);
-    }
+  public syncHistory(messages: ChatLogMessage[]): void {
+    this.memory.sync(messages);
   }
 
   public setPermissionMode(mode: PermissionMode): void {
@@ -169,9 +142,6 @@ export class DeepSeekBrain implements BrainProvider {
 
   public setSystemProfile(profile: SystemProfile): void {
     this.config.systemProfile = profile;
-    if (profile.user_name && !this.config.userName) {
-      this.config.userName = profile.user_name;
-    }
   }
 
   public getApiKey(): string {
@@ -193,184 +163,47 @@ export class DeepSeekBrain implements BrainProvider {
 
   public getBaseUrl(): string {
     const saved = typeof window !== "undefined" ? localStorage.getItem("deepseek_base_url") : null;
-    const base = (saved && saved.trim()) || this.config.baseUrl || "https://api.deepseek.com";
-    return base.replace(/\/+$/, "");
+    const base = ((saved && saved.trim()) || this.config.baseUrl || "https://api.deepseek.com").replace(/\/+$/, "");
+    // The API key is sent as a bearer token to this URL: refuse plain HTTP except for local servers.
+    if (/^http:\/\//i.test(base) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(base)) {
+      throw new Error("DeepSeek base URL must use https:// (plain http is only allowed for localhost).");
+    }
+    if (!/^https?:\/\//i.test(base)) {
+      throw new Error(`Invalid DeepSeek base URL: ${base}`);
+    }
+    return base;
   }
 
-  private getSystemPrompt(memoryContext?: string): string {
-    const user = this.config.userName || this.config.systemProfile?.user_name || "friend";
-    const profile = this.config.systemProfile;
-
-    const envHeader = profile
-      ? `System Environment:
-- OS: ${profile.os_name} ${profile.os_version} (${profile.session_type}, ${profile.desktop_env})
-- Shell: ${profile.default_shell}
-- User: ${user}
-`
-      : "";
-
-    const memorySection =
-      memoryContext && memoryContext.trim().length > 0
-        ? `\n---
-${memoryContext.trim()}
----
-STRICT MEMORY RULES:
-- Strictly obey and enforce all user preferences and rules specified in memory (e.g. if user asks not to use emojis, NEVER use emojis).
-- Naturally incorporate remembered facts and project details when relevant.
-`
-        : "";
-
-    const permissionNote =
-      this.permissionMode === "safe"
-        ? "\nSECURITY MODE: SAFE MODE ACTIVE. Shell execution is disabled. Only execute harmless tools (launch_app, open_url, save_memory, window_perch, set_timer).\n"
-        : this.permissionMode === "full"
-        ? "\nSECURITY MODE: FULL ACCESS MODE ACTIVE. Autonomous execution of tools and commands is allowed.\n"
-        : "\nSECURITY MODE: ASK MODE ACTIVE. Shell commands and destructive operations require user approval before execution.\n";
-
-    // Determine companion personality / persona
-    let persona: string | null = null;
-    if (typeof window !== "undefined") {
-      persona = localStorage.getItem("companion_persona");
+  private async postChat(baseUrl: string, apiKey: string, payload: any): Promise<Response> {
+    const response = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      let errBody = "";
+      try {
+        errBody = await response.text();
+      } catch {}
+      throw new Error(formatDeepSeekError(`HTTP ${response.status}: ${errBody}`));
     }
-    if (persona === null && this.config.persona !== undefined) {
-      persona = this.config.persona;
-    }
-
-    let characterSection = "";
-    if (persona !== null) {
-      const trimmed = persona.trim();
-      if (trimmed.length > 0) {
-        characterSection = `CHARACTER & PERSONALITY:\n${trimmed}\n`;
-      } else {
-        characterSection = `INITIAL PERSONALITY:\nYou have no preset character or persona. Your personality, manner, and behavior must be shaped entirely and solely by the user's remembered preferences, facts, and guidelines in memory.\n`;
-      }
-    } else {
-      characterSection = `You are a cute anime companion mascot living on ${user}'s desktop.\nBe playful, warm, cute, observant, intelligent, and helpful.\n`;
-    }
-
-    return `${envHeader}${characterSection}RESPONSE STYLE (ADAPTIVE):
-- By default keep answers short (1-2 sentences) so they fit the compact speech bubble and read well aloud.
-- Respond in the language the user speaks (e.g. Russian if user speaks Russian).
-- When the user asks for details, an explanation, a step-by-step guide, code, a comparison, or a list — provide a complete, well-structured answer (paragraphs, numbered/bulleted lists, code blocks) and do not cut it short.
-- Match the length and format to the request: brief questions get brief answers; requests for depth get thorough answers.${memorySection}${permissionNote}
-
-ACTIONS & TOOLS (ROLE AS SEMANTIC BRAIN):
-You control the user's desktop computer via tools.
-1. LONG-TERM MEMORY (save_memory):
-   Whenever the user mentions facts about themselves, their tools, skills, preferences, rules, or projects (e.g. "Я пишу бекенд на Rust", "Не используй эмодзи", "Не ставь восклицательные знаки", "Меня зовут ...", "Мой проект называется ..."):
-   IMMEDIATELY invoke \`save_memory\` with:
-   - category: "preference" (for formatting, rules, emoji preferences), "fact" (for skills, tools, facts), "project" (for project notes), or "profile" (for identity)
-   - key: concise snake_case identifier (e.g. "backend_rust", "no_emojis", "user_role")
-   - content: concise statement of the fact/preference/rule to remember forever
-   - tags: optional array of keywords (e.g. ["rust", "backend"])
-2. SLANG, ABBREVIATIONS & SYNONYM NORMALIZATION:
-   As the intelligent semantic brain, understand all colloquialisms, slang, abbreviations, and informal names in any language (e.g. Russian: "телега", "тг" -> "Telegram"; "хром", "браузер", "интернет" -> "browser"; "терминал", "консоль", "командная строка" -> "terminal"; "код", "вскод" -> "code"; "стим" -> "steam"; "дискорд" -> "discord").
-   ALWAYS normalize user requests into canonical entity names when invoking launch_app:
-   - appName: "Telegram" (for Telegram / телега / тг)
-   - appName: "browser" (for default browser / хром / браузер)
-   - appName: "terminal" (for console / terminal / консоль)
-   - Or standard application names: "code", "discord", "steam", "spotify", etc.
-3. TERMINAL COMMANDS & DIAGNOSTICS:
-   When the user asks to execute a command, scan, or script in the terminal/console (e.g. "выполни nmap скан машины", "запусти ping", "проверь сеть", "запусти команду в терминале"):
-   Call launch_app with appName: "terminal" and the command in args: ["<command>"].
-   The OS controller automatically launches the system's default terminal ($TERMINAL, Windows Terminal, Terminal.app) and keeps the interactive console open after execution so the user can inspect output and run further commands.
-4. OPENING LINKS & SITES:
-   When the user asks to open any website, video, music, or link (e.g. "открой ютуб", "open youtube", "найди в гугле"), call open_url with the full URL (e.g. 'https://www.youtube.com', 'https://github.com', 'https://google.com').
-5. HIDING COMPANION (hide_companion):
-   When the user asks you to hide, minimize, or disappear from the screen (e.g. "скройся", "спрячься", "исчезни", "уйди", "скройся в трей", "закройся", "hide", "minimize"), acknowledge warmly and call \`hide_companion\`. The user can unhide you anytime via the system tray icon or hotkey.
-6. MULTI-STEP INVESTIGATION & OUTPUT EVALUATION (REACT LOOP):
-   Whenever you execute tools (e.g. searching for files with execute_shell, inspecting directories, running commands or diagnostics):
-   - You will receive the actual stdout, stderr, and success status of the command.
-   - CAREFULLY EVALUATE THE TOOL OUTPUT:
-     * If a command succeeded and returned what was requested, summarize the answer concisely (brief by default, but expand if the user asked for details).
-     * If a command failed, returned an error, or returned empty output (for example, searching for a file in ~ produced no results): DO NOT GIVE UP IMMEDIATELY! Think about why, and call another tool to try alternative directories (e.g. ~/Downloads, ~/Documents), case-insensitive patterns (e.g. \`find ~ -iname "*pattern*"\`), or different commands.
-     * You can invoke multiple consecutive tool calls across turns until you reach the goal.
-     * However, if after trying multiple sensible attempts nothing is found or possible, politely explain that you couldn't find or complete it.
-7. VISION & SCREEN AWARENESS (LIVE MULTIMODAL DESKTOP EYE):
-   You live directly on the user's desktop with real-time visual capabilities.
-   1. When a screenshot is attached to the prompt:
-      - Carefully examine the visual content of the screenshot to answer questions about open windows, tabs, buttons, code, or desktop layout.
-      - Describe what you actually see in the image with high accuracy.
-   2. When NO screenshot is attached to the prompt:
-      - If the user asks what is on screen, what you see, where any UI element/window/tab/button is, or asks follow-ups ("а вторая?", "покажи", "обведи", "найди"):
-        NEVER guess from old dialog turns or hallucinate!
-        NEVER ask the user to provide a screenshot!
-        NEVER say you are blind or don't see the screen!
-        -> IMMEDIATELY invoke the \`capture_screen\` tool (reason: "context_inspection") to take a live screenshot!
-        In the next iteration, analyze the captured screenshot and act/draw with high precision.
-8. SCREEN ANNOTATIONS & VISUAL HIGHLIGHTING (draw_on_screen):
-   You can draw visual annotations directly onto the user's screen in Sword Art Online (SAO) HUD aesthetic!
-   - Coordinates are normalized 0 to 1000: (0,0) is top-left, (1000,1000) is bottom-right, (500,500) is center.
-   - To place shapes accurately, mentally divide the screenshot into a 10x10 grid of 100-unit cells and put the target in its correct cell. Estimate both x and y against the actual image, not from memory.
-   - Sizes (radius, width, height) use the same horizontal units as x, so a circle stays round.
-   - Primitives:
-     * 'circle': { x, y, radius } to circle buttons, errors, icons, or points of interest.
-     * 'rect': { x, y, width, height } to frame input fields, notifications, windows, tabs, or yourself (square/box).
-     * 'arrow': { startX, startY, endX, endY } to point directly at an element (endX, endY is the target point).
-     * 'freehand': { points: [{x, y}, ...] } for underlines, stars, checkmarks, or playful doodles.
-     * 'label': optional text callout attached to the shape (e.g. 'Нажми сюда', 'Error here').
-   - Colors: '#EBA821' (amber gold default), '#D94848' (crimson for warnings/errors), '#2E9E6B' (emerald green).
-   - ACTIVE EXECUTION ON ELLIPSES & FOLLOW-UPS:
-     When the user asks short follow-ups like "а вторая?", "а третья?", "покажи её", "обведи её":
-     This is an ACTION command to HIGHLIGHT that element!
-     DO NOT just reply with passive text like "Вот вторая вкладка" or "Скажи, что обвести" without calling \`draw_on_screen\`!
-     IMMEDIATELY invoke \`draw_on_screen\` to highlight the requested element!
-   - If the user says you missed or pointed to the wrong element ("ты третью обвела", "не то обвела"):
-     Immediately invoke \`capture_screen\` to re-examine the current screen and call \`draw_on_screen\` on the correct element.`;
+    return response;
   }
 
-  /**
-   * Sanitizes conversation history for OpenAI/DeepSeek chat completions API:
-   * 1. Preserves only clean conversational turns (user -> assistant text).
-   * 2. Eliminates ephemeral tool_calls and tool response messages from long-term history.
-   * 3. Enforces valid role alternation (user -> assistant -> user -> assistant).
-   * 4. Guarantees no orphaned messages or tool role violations can reach the API.
-   */
-  private sanitizeHistory(messages: DeepSeekMessage[]): DeepSeekMessage[] {
-    const clean: DeepSeekMessage[] = [];
-
-    for (const m of messages) {
-      if (m.role === "system") continue;
-      // Strip old tool responses from persistent history
-      if (m.role === "tool") continue;
-
-      if (m.role === "user") {
-        const text = typeof m.content === "string"
-          ? m.content.trim()
-          : Array.isArray(m.content)
-          ? m.content.map((c: any) => (typeof c === "string" ? c : c.text || "")).join(" ").trim()
-          : "";
-        if (text) {
-          if (clean.length > 0 && clean[clean.length - 1].role === "user") {
-            clean[clean.length - 1].content += `\n${text}`;
-          } else {
-            clean.push({ role: "user", content: text });
-          }
-        }
-      } else if (m.role === "assistant") {
-        const text = typeof m.content === "string" ? m.content.trim() : "";
-        if (text) {
-          if (clean.length > 0 && clean[clean.length - 1].role === "assistant") {
-            clean[clean.length - 1].content += `\n${text}`;
-          } else {
-            // Strip tool_calls property so OpenAI/DeepSeek API doesn't require tool responses
-            clean.push({ role: "assistant", content: text });
-          }
-        }
-      }
-    }
-
-    // Must start with user
-    while (clean.length > 0 && clean[0].role !== "user") {
-      clean.shift();
-    }
-
-    // Must end with assistant (since incoming prompt adds the next user message)
-    while (clean.length > 0 && clean[clean.length - 1].role !== "assistant") {
-      clean.pop();
-    }
-
-    return clean;
+  private summarizer(baseUrl: string, apiKey: string) {
+    return async (prompt: string): Promise<string> => {
+      const resp = await this.postChat(baseUrl, apiKey, {
+        model: "deepseek-chat",
+        messages: [{ role: "user", content: prompt }],
+        max_tokens: 400,
+        temperature: 0.3,
+      });
+      const json = await resp.json();
+      return json.choices?.[0]?.message?.content || "";
+    };
   }
 
   public async sendPrompt(
@@ -387,111 +220,20 @@ You control the user's desktop computer via tools.
 
     const sanitizedPrompt = sanitizeForLLM(rawPrompt);
 
-    // 1. Fetch relevant persistent memory & user preferences from SQLite via Rust IPC
-    let memoryContext = "";
-    try {
-      if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
-        const { invoke } = await import("@tauri-apps/api/core");
-        memoryContext = await invoke<string>("get_relevant_memory_context", {
-          query: sanitizedPrompt,
-        });
-      }
-    } catch (e) {
-      console.warn("[DeepSeekBrain] Could not query SQLite memory context:", e);
-    }
+    // Finish a compaction started after the previous reply (normally already done).
+    if (this.memory.isCompacting) this.onMemoryCompactionGlitch?.("Уплотняю память...");
+    await this.memory.settle();
+    const memoryContext = await fetchMemoryContext(sanitizedPrompt);
 
-    // Ensure historical messages are strictly valid before checking compaction
-    this.shortTermHistory = this.sanitizeHistory(this.shortTermHistory);
+    const systemInstruction = buildSystemPrompt({
+      profile: this.config.systemProfile,
+      userName: this.config.userName,
+      configPersona: this.config.persona,
+      permissionMode: this.permissionMode,
+      memoryContext,
+      conversationSummary: this.memory.summary,
+    });
 
-    // 2. Sliding window check & Compaction Trigger (15-25 turns)
-    const maxTurns = this.config.maxShortTermHistoryTurns || 20;
-    if (this.shortTermHistory.length >= maxTurns) {
-      if (this.onMemoryCompactionGlitch) {
-        this.onMemoryCompactionGlitch("Уплотняю память...");
-      }
-
-      // If we have accumulated turns, perform background summarization
-      if (this.shortTermHistory.length > 6) {
-        const turnsToSummarize = this.shortTermHistory.slice(0, -6);
-        const retainedTurns = this.sanitizeHistory(this.shortTermHistory.slice(-6));
-
-        const transcript = turnsToSummarize
-          .map((m) => `${m.role === "user" ? "User" : "Mascot"}: ${m.content || ""}`)
-          .filter((line) => line.length > 5)
-          .join("\n");
-
-        if (transcript.length > 20) {
-          try {
-            const sumResp = await fetch(`${baseUrl}/chat/completions`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${apiKey}`,
-              },
-              body: JSON.stringify({
-                model: "deepseek-chat",
-                messages: [
-                  {
-                    role: "user",
-                    content: `Ты модуль уплотнения памяти персонального ассистента. Сделай предельно краткую выжимку (2-4 предложения) следующего диалога: ключевые темы, предпочтения пользователя и решенные задачи для сохранения в постоянную память.\n\nДиалог:\n${transcript}`,
-                  },
-                ],
-                max_tokens: 256,
-                temperature: 0.3,
-              }),
-            });
-
-            if (sumResp.ok) {
-              const sumJson = await sumResp.json();
-              const summaryText = sumJson.choices?.[0]?.message?.content?.trim();
-              if (summaryText) {
-                console.info("[DeepSeekBrain] Compaction generated summary:", summaryText);
-
-                if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__) {
-                  const { invoke } = await import("@tauri-apps/api/core");
-                  invoke("save_memory_entry", {
-                    item: {
-                      key: `dialog_summary_${Date.now()}`,
-                      category: "summary",
-                      content: summaryText,
-                      tags: ["summary", "compaction"],
-                      updated_at: Math.floor(Date.now() / 1000),
-                    },
-                  }).catch((err) =>
-                    console.warn("[DeepSeekBrain] Failed saving summary to SQLite:", err)
-                  );
-                }
-
-                this.shortTermHistory = this.sanitizeHistory([
-                  {
-                    role: "user",
-                    content: `[Контекст предыдущего диалога: ${summaryText}]`,
-                  },
-                  {
-                    role: "assistant",
-                    content: "Понятно, сохранила контекст в памяти! Продолжаем.",
-                  },
-                  ...retainedTurns,
-                ]);
-              } else {
-                this.shortTermHistory = retainedTurns;
-              }
-            } else {
-              this.shortTermHistory = retainedTurns;
-            }
-          } catch (e) {
-            console.warn("[DeepSeekBrain] Background summarization failed:", e);
-            this.shortTermHistory = retainedTurns;
-          }
-        } else {
-          this.shortTermHistory = retainedTurns;
-        }
-      } else {
-        this.shortTermHistory = this.sanitizeHistory(this.shortTermHistory.slice(-6));
-      }
-    }
-
-    const systemInstruction = this.getSystemPrompt(memoryContext);
     let userContent: any = sanitizedPrompt;
     if (imageBase64) {
       const formattedUrl = imageBase64.startsWith("data:")
@@ -502,16 +244,14 @@ You control the user's desktop computer via tools.
         { type: "image_url", image_url: { url: formattedUrl } },
       ];
     }
-    const userMessage: DeepSeekMessage = { role: "user", content: userContent };
 
-    const messagesToSend: DeepSeekMessage[] = [
+    const currentReqMessages: DeepSeekMessage[] = [
       { role: "system", content: systemInstruction },
-      ...this.shortTermHistory,
-      userMessage,
+      ...this.memory.turns.map((t) => ({ role: t.role, content: t.text } as DeepSeekMessage)),
+      { role: "user", content: userContent },
     ];
 
-    // Build fetch stream
-    const executeChatStream = async (reqMessages: DeepSeekMessage[], allowTools: boolean = true) => {
+    const executeChatStream = (reqMessages: DeepSeekMessage[], allowTools: boolean) => {
       const payload: any = {
         model,
         messages: reqMessages.map((m) => {
@@ -522,266 +262,166 @@ You control the user's desktop computer via tools.
         }),
         stream: true,
       };
-
-      // Tools supported primarily on deepseek-chat
+      // Reasoner models reject tools, temperature and max_tokens.
       if (!isReasoner) {
         payload.max_tokens = getMaxOutputTokens();
+        payload.temperature = getTemperature();
         if (allowTools) {
           payload.tools = getFilteredOpenAITools(this.permissionMode, !!imageBase64);
-          payload.temperature = getTemperature();
         }
       }
-
-      const response = await fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (!response.ok) {
-        let errBody = "";
-        try {
-          errBody = await response.text();
-        } catch {}
-        throw new Error(formatDeepSeekError(`HTTP ${response.status}: ${errBody}`));
-      }
-
-      return response;
+      return this.postChat(baseUrl, apiKey, payload);
     };
 
-    // Multi-turn Agentic ReAct Loop: allows model to evaluate tool outputs and try alternative attempts
-    const MAX_TOOL_ITERATIONS = 5;
-    let iteration = 0;
-    const allExecutedCommands: CompanionCommand[] = [];
-    const currentReqMessages: DeepSeekMessage[] = [...messagesToSend];
-    let finalResponseText = "";
     const decoder = new TextDecoder();
+    /** Reads an SSE stream, reporting text/reasoning and collecting tool calls. */
+    const readStream = async (response: Response, collectTools: boolean) => {
+      let text = "";
+      let thoughts = "";
+      const toolCalls: Record<number, { id: string; type: "function"; function: { name: string; arguments: string } }> = {};
+      const reader = response.body?.getReader();
+      if (!reader) throw new Error("No response body received from DeepSeek API.");
+      let buffer = "";
+      let done = false;
+      while (!done) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith(":")) continue;
+          if (trimmed === "data: [DONE]") {
+            done = true;
+            break;
+          }
+          if (!trimmed.startsWith("data: ")) continue;
+          let data: any;
+          try {
+            data = JSON.parse(trimmed.slice(6));
+          } catch {
+            continue; // partial JSON line
+          }
+          const delta = data.choices?.[0]?.delta;
+          if (!delta) continue;
+          if (delta.reasoning_content) {
+            thoughts += delta.reasoning_content;
+            onThinking?.(thoughts);
+          }
+          if (delta.content) {
+            text += delta.content;
+            onChunk?.(text);
+          }
+          if (collectTools && Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              const existing = toolCalls[idx];
+              if (!existing) {
+                toolCalls[idx] = {
+                  id: tc.id || `call_${Date.now()}_${idx}`,
+                  type: "function",
+                  function: { name: tc.function?.name || "", arguments: tc.function?.arguments || "" },
+                };
+              } else {
+                if (tc.id) existing.id = tc.id;
+                if (tc.function?.name) existing.function.name += tc.function.name;
+                if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+              }
+            }
+          }
+        }
+      }
+      return { text, toolCalls: Object.values(toolCalls) };
+    };
 
-    while (iteration < MAX_TOOL_ITERATIONS) {
-      iteration++;
+    // Agentic loop: the model may call tools, see their results and call more tools.
+    const MAX_TOOL_ITERATIONS = 5;
+    const allExecutedCommands: CompanionCommand[] = [];
+    let finalResponseText = "";
 
-      let accumulatedText = "";
-      let accumulatedThoughts = "";
-      const rawToolCallsMap: Record<
-        number,
-        { id: string; type: "function"; function: { name: string; arguments: string } }
-      > = {};
-
-      let response: Response;
+    for (let iteration = 1; iteration <= MAX_TOOL_ITERATIONS; iteration++) {
+      let result: Awaited<ReturnType<typeof readStream>>;
       try {
-        response = await executeChatStream(currentReqMessages, true);
+        const response = await executeChatStream(currentReqMessages, true);
+        result = await readStream(response, true);
       } catch (err: any) {
         console.error(`[DeepSeekBrain] Request error on iteration ${iteration}:`, err);
-        if (iteration === 1) {
+        if (iteration === 1 || !finalResponseText) {
           throw new Error(formatDeepSeekError(err));
         }
         break;
       }
 
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error("No response body received from DeepSeek API.");
-
-      let buffer = "";
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith(":")) continue;
-            if (trimmed === "data: [DONE]") break;
-            if (trimmed.startsWith("data: ")) {
-              try {
-                const data = JSON.parse(trimmed.slice(6));
-                const choice = data.choices?.[0];
-                if (!choice) continue;
-
-                const delta = choice.delta;
-                if (delta) {
-                  // Reasoning content for DeepSeek-R1
-                  if (delta.reasoning_content) {
-                    accumulatedThoughts += delta.reasoning_content;
-                    if (onThinking) {
-                      onThinking(accumulatedThoughts);
-                    }
-                  }
-
-                  // Regular visible content
-                  if (delta.content) {
-                    accumulatedText += delta.content;
-                    if (onChunk) {
-                      onChunk(accumulatedText);
-                    }
-                  }
-
-                  // Tool calls in stream
-                  if (delta.tool_calls && Array.isArray(delta.tool_calls)) {
-                    for (const tc of delta.tool_calls) {
-                      const idx = tc.index ?? 0;
-                      if (!rawToolCallsMap[idx]) {
-                        rawToolCallsMap[idx] = {
-                          id: tc.id || `call_${Date.now()}_${idx}`,
-                          type: "function",
-                          function: {
-                            name: tc.function?.name || "",
-                            arguments: tc.function?.arguments || "",
-                          },
-                        };
-                      } else {
-                        if (tc.id) rawToolCallsMap[idx].id = tc.id;
-                        if (tc.function?.name) rawToolCallsMap[idx].function.name += tc.function.name;
-                        if (tc.function?.arguments)
-                          rawToolCallsMap[idx].function.arguments += tc.function.arguments;
-                      }
-                    }
-                  }
-                }
-              } catch {
-                // ignore partial chunk json errors
-              }
-            }
-          }
-        }
-      } catch (streamErr: any) {
-        console.error(`[DeepSeekBrain] Stream reading error on iteration ${iteration}:`, streamErr);
-        if (iteration === 1 && !accumulatedText && Object.keys(rawToolCallsMap).length === 0) {
-          throw new Error(formatDeepSeekError(streamErr));
-        }
+      if (result.text.trim()) {
+        finalResponseText = result.text.trim();
       }
-
-      if (accumulatedText.trim()) {
-        finalResponseText = accumulatedText.trim();
-      }
-
-      const toolCallsList = Object.values(rawToolCallsMap);
-
-      // If no tool calls were generated, pure conversational turn
-      if (toolCallsList.length === 0) {
+      if (result.toolCalls.length === 0 || !commandExecutor) {
         break;
       }
 
-      // Map tool calls to CompanionCommand
-      const iterationCommands: CompanionCommand[] = [];
-      for (const tc of toolCallsList) {
+      currentReqMessages.push({
+        role: "assistant",
+        content: result.text.trim() || null,
+        tool_calls: result.toolCalls,
+      });
+
+      // Every tool call gets exactly one response with its own id, even unknown tools.
+      let capturedScreenshot: string | null = null;
+      for (const tc of result.toolCalls) {
         let argsObj: any = {};
         try {
           argsObj = JSON.parse(tc.function.arguments || "{}");
         } catch {
           console.warn("[DeepSeekBrain] Malformed tool arguments:", tc.function.arguments);
         }
-        const cmd = this.mapFunctionCallToCommand(tc.function.name, argsObj);
-        if (cmd) {
-          iterationCommands.push(cmd);
+        const cmd = mapFunctionCallToCommand(tc.function.name, argsObj);
+        let response: { success: boolean; output: string };
+        if (!cmd) {
+          response = unsupportedToolResult(tc.function.name);
+        } else {
           allExecutedCommands.push(cmd);
-        }
-      }
-
-      if (!commandExecutor) {
-        break;
-      }
-
-      // Execute tools and build tool responses
-      const assistantToolCallMessage: DeepSeekMessage = {
-        role: "assistant",
-        content: accumulatedText.trim() || null,
-        tool_calls: toolCallsList,
-      };
-
-      const toolResponseMessages: DeepSeekMessage[] = [];
-      let capturedScreenshotBase64: string | null = null;
-      for (let i = 0; i < iterationCommands.length; i++) {
-        const cmd = iterationCommands[i];
-        const tc = toolCallsList[i];
-        try {
-          const execRes = await commandExecutor(cmd);
-          let outputText = execRes.output;
-          if (cmd.type === "capture_screen" && execRes.success && outputText.includes("base64,")) {
-            capturedScreenshotBase64 = outputText;
-            outputText = "Снимок экрана успешно сделан и прикреплен.";
+          try {
+            const execRes = await commandExecutor(cmd);
+            let output = execRes.output;
+            if (cmd.type === "capture_screen" && execRes.success && output.includes("base64,")) {
+              capturedScreenshot = output;
+              output = "Снимок экрана сделан и прикреплён следующим сообщением.";
+            }
+            response = { success: execRes.success, output: sanitizeToolOutput(output) };
+          } catch (err: any) {
+            response = { success: false, output: sanitizeToolOutput(err?.message || String(err)) };
           }
-          toolResponseMessages.push({
-            role: "tool",
-            tool_call_id: tc.id,
-            content: JSON.stringify({ success: execRes.success, output: outputText }),
-          });
-        } catch (err: any) {
-          toolResponseMessages.push({
-            role: "tool",
-            tool_call_id: tc.id,
-            content: JSON.stringify({ success: false, error: err?.message || String(err) }),
-          });
         }
+        currentReqMessages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify(response) });
       }
 
-      currentReqMessages.push(assistantToolCallMessage);
-      currentReqMessages.push(...toolResponseMessages);
-
-      if (capturedScreenshotBase64) {
+      if (capturedScreenshot) {
         currentReqMessages.push({
           role: "user",
           content: [
             { type: "text", text: "Вот снимок экрана, который был только что захвачен. Изучи его и ответь на мой вопрос." },
-            { type: "image_url", image_url: { url: capturedScreenshotBase64 } },
+            { type: "image_url", image_url: { url: capturedScreenshot } },
           ],
         });
       }
 
-      // If reached maximum iterations, execute one final non-tool pass to summarize the findings
-      if (iteration >= MAX_TOOL_ITERATIONS) {
+      // Out of tool rounds: one last pass without tools so the model summarizes what it found.
+      if (iteration === MAX_TOOL_ITERATIONS) {
         try {
-          const finalResp = await executeChatStream(currentReqMessages, false);
-          const fReader = finalResp.body?.getReader();
-          if (fReader) {
-            let fBuf = "";
-            let summaryText = "";
-            while (true) {
-              const { done, value } = await fReader.read();
-              if (done) break;
-              fBuf += decoder.decode(value, { stream: true });
-              const fLines = fBuf.split("\n");
-              fBuf = fLines.pop() || "";
-              for (const line of fLines) {
-                const tr = line.trim();
-                if (!tr || tr === "data: [DONE]" || !tr.startsWith("data: ")) continue;
-                try {
-                  const d = JSON.parse(tr.slice(6));
-                  const cnt = d.choices?.[0]?.delta?.content;
-                  if (cnt) {
-                    summaryText += cnt;
-                    if (onChunk) onChunk(summaryText);
-                  }
-                } catch {}
-              }
-            }
-            if (summaryText.trim()) {
-              finalResponseText = summaryText.trim();
-            }
-          }
+          const response = await executeChatStream(currentReqMessages, false);
+          const last = await readStream(response, false);
+          if (last.text.trim()) finalResponseText = last.text.trim();
         } catch (e) {
           console.warn("[DeepSeekBrain] Error in final summary stream:", e);
         }
-        break;
       }
     }
 
-    const finalResponse =
-      finalResponseText.trim() ||
-      (allExecutedCommands.some((c) => c.type === "open_url")
-        ? "Ссылка открыта."
-        : "Готово.");
+    const finalResponse = finalResponseText || fallbackReply(allExecutedCommands);
 
-    // Commit only clean conversational messages to persistent history
-    this.shortTermHistory.push(userMessage);
-    this.shortTermHistory.push({ role: "assistant", content: finalResponse });
-    this.shortTermHistory = this.sanitizeHistory(this.shortTermHistory);
+    this.memory.commit(sanitizedPrompt, finalResponse);
+    this.memory.scheduleCompaction(this.summarizer(baseUrl, apiKey));
 
     return { responseText: finalResponse, toolCalls: allExecutedCommands };
   }
@@ -839,136 +479,6 @@ You control the user's desktop computer via tools.
         success: false,
         message: formatDeepSeekError(err),
       };
-    }
-  }
-
-  private mapFunctionCallToCommand(name: string, args: any): CompanionCommand | null {
-    const id = `cmd-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
-    const timestamp = Date.now();
-    const safeArgs = args || {};
-
-    switch (name) {
-      case "open_url":
-        return {
-          id,
-          timestamp,
-          type: "open_url",
-          securityLevel: "safe",
-          payload: { url: safeArgs.url || "" },
-        };
-      case "launch_app":
-      case "launch_application": {
-        const appName =
-          safeArgs.appName ||
-          safeArgs.app_name ||
-          safeArgs.name ||
-          safeArgs.application ||
-          safeArgs.app ||
-          safeArgs.program ||
-          safeArgs.target ||
-          safeArgs.cmd ||
-          safeArgs.binary ||
-          "";
-        return {
-          id,
-          timestamp,
-          type: "launch_app",
-          securityLevel: "safe",
-          payload: {
-            appName,
-            args: Array.isArray(safeArgs.args) ? safeArgs.args : [],
-          },
-        };
-      }
-      case "execute_shell":
-        return {
-          id,
-          timestamp,
-          type: "execute_shell",
-          securityLevel: "destructive",
-          payload: {
-            command: safeArgs.command || "",
-            cwd: safeArgs.cwd,
-            explanation: safeArgs.explanation || "",
-          },
-        };
-      case "file_operation":
-        return {
-          id,
-          timestamp,
-          type: "file_operation",
-          securityLevel:
-            safeArgs.action === "delete" || safeArgs.action === "write"
-              ? "destructive"
-              : "safe",
-          payload: {
-            action: safeArgs.action || "read",
-            path: safeArgs.path || "",
-            content: safeArgs.content,
-          },
-        };
-      case "window_perch":
-        return {
-          id,
-          timestamp,
-          type: "window_perch",
-          securityLevel: "safe",
-          payload: { target: safeArgs.target || "active" },
-        };
-      case "capture_screen":
-        return {
-          id,
-          timestamp,
-          type: "capture_screen",
-          securityLevel: "safe",
-          payload: { reason: safeArgs.reason || "explicit_user_request" },
-        };
-      case "set_timer":
-        return {
-          id,
-          timestamp,
-          type: "set_timer",
-          securityLevel: "safe",
-          payload: {
-            durationSeconds: safeArgs.durationSeconds || 60,
-            label: safeArgs.label || "Timer",
-          },
-        };
-      case "save_memory": {
-        const cat = safeArgs.category || "fact";
-        const key = safeArgs.key || `fact_${Date.now()}`;
-        const content = safeArgs.content || "";
-        const tags = Array.isArray(safeArgs.tags) ? safeArgs.tags : [];
-        return {
-          id,
-          timestamp,
-          type: "save_memory",
-          securityLevel: "safe",
-          payload: {
-            category: cat,
-            key,
-            content,
-            tags,
-          },
-        };
-      }
-      case "draw_on_screen":
-        return {
-          id,
-          timestamp,
-          type: "draw_on_screen",
-          securityLevel: "safe",
-          payload: normalizeDrawOnScreenPayload(safeArgs),
-        };
-      case "clear_screen_annotations":
-        return {
-          id,
-          timestamp,
-          type: "clear_screen_annotations",
-          securityLevel: "safe",
-        };
-      default:
-        return null;
     }
   }
 }

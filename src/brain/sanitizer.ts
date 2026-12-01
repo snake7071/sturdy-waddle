@@ -23,16 +23,21 @@ const REDACTION_PATTERNS: SecretPattern[] = [
     regex: /AIzaSy[A-Za-z0-9_-]{33}/g,
     replacement: "[REDACTED_GEMINI_KEY]",
   },
-  // 2. OpenAI / Anthropic / Groq standard keys
-  {
-    name: "OpenAI API Key",
-    regex: /sk-[a-zA-Z0-9]{20,T3BlbkFJ[a-zA-Z0-9]{20,}/g,
-    replacement: "[REDACTED_OPENAI_KEY]",
-  },
+  // 2. Anthropic, then generic "sk-" keys (OpenAI sk-/sk-proj-/sk-svcacct-, DeepSeek sk-<hex>, …)
   {
     name: "Anthropic API Key",
-    regex: /sk-ant-api[a-zA-Z0-9_-]{30,}/g,
+    regex: /sk-ant-[a-zA-Z0-9_-]{20,}/g,
     replacement: "[REDACTED_ANTHROPIC_KEY]",
+  },
+  {
+    name: "OpenAI-style API Key",
+    regex: /\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}/g,
+    replacement: "[REDACTED_API_KEY]",
+  },
+  {
+    name: "Groq API Key",
+    regex: /\bgsk_[A-Za-z0-9]{20,}/g,
+    replacement: "[REDACTED_API_KEY]",
   },
   // 3. GitHub Tokens (Personal Access Token, Fine-grained, OAuth)
   {
@@ -67,6 +72,12 @@ const REDACTION_PATTERNS: SecretPattern[] = [
     name: "Sensitive Env Variable",
     regex: /(?:export\s+)?([A-Za-z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|AUTH)[A-Za-z0-9_]*\s*=\s*)(['"]?)([^'"\r\n\s]+)\2/gi,
     replacement: "$1$2[REDACTED_SECRET]$2",
+  },
+  // 6b. Passwords stated in prose ("password: hunter2", "мой пароль — qwerty123")
+  {
+    name: "Password In Text",
+    regex: /((?:password|passwd|пароль)(?:\s+(?:is|это)\s+|\s*[:=]\s*|\s+[—-]\s+))(['"«]?)([^\s'"»]{4,})/gi,
+    replacement: "$1$2[REDACTED_PASSWORD]",
   },
   // 7. Database & Connection Strings with credentials
   {

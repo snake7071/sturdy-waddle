@@ -168,15 +168,64 @@ export interface CommandExecutionResult {
   requiresUserApproval?: boolean;
 }
 
-export function isDestructiveCommand(command: CompanionCommand): boolean {
-  if (command.type === "execute_shell") {
-    return true;
+const TERMINAL_ALIASES = ["terminal", "console", "терминал", "консоль"];
+const BROWSER_ALIASES = ["browser", "браузер"];
+
+function nonEmptyArgs(args?: string[]): string[] {
+  return (args || []).filter((a) => typeof a === "string" && a.trim().length > 0);
+}
+
+/**
+ * Whether a command can run arbitrary code or destroy data and therefore needs the user's
+ * approval in 'ask' mode (and is blocked outright in 'safe' mode).
+ *
+ * `launch_app` counts when it would run a command in a terminal, or pass arguments to a
+ * program (e.g. `bash -c …`, `python -c …`). Opening a URL via the "browser" alias and
+ * launching an app without arguments stay harmless. The Rust side enforces the same rule
+ * for 'safe' mode (`check_launch_policy` in src-tauri/src/hands/mod.rs).
+ */
+export function requiresApproval(command: CompanionCommand): boolean {
+  switch (command.type) {
+    case "execute_shell":
+      return true;
+    case "file_operation":
+      return command.payload.action === "delete" || command.payload.action === "write";
+    case "launch_app":
+    case "launch_application": {
+      const app = (command.payload.appName || "").trim().toLowerCase();
+      if (nonEmptyArgs(command.payload.args).length === 0) return false;
+      return !BROWSER_ALIASES.includes(app);
+    }
+    default:
+      return false;
   }
-  if (
-    command.type === "file_operation" &&
-    (command.payload.action === "delete" || command.payload.action === "write")
-  ) {
-    return true;
+}
+
+/** @deprecated use requiresApproval */
+export const isDestructiveCommand = requiresApproval;
+
+/**
+ * Exact, human-readable description of what will run — shown in the approval prompt.
+ * Never uses the model's own `explanation` as the primary text, since that is model-written.
+ */
+export function describeCommandForApproval(command: CompanionCommand): string {
+  switch (command.type) {
+    case "execute_shell": {
+      const cwd = command.payload.cwd ? ` (в ${command.payload.cwd})` : "";
+      return `$ ${command.payload.command}${cwd}`;
+    }
+    case "launch_app":
+    case "launch_application": {
+      const app = (command.payload.appName || "").trim();
+      const args = nonEmptyArgs(command.payload.args);
+      if (TERMINAL_ALIASES.includes(app.toLowerCase())) {
+        return `Терминал: $ ${args.join(" ")}`;
+      }
+      return `Запуск: ${[app, ...args.map((a) => JSON.stringify(a))].join(" ")}`;
+    }
+    case "file_operation":
+      return `Файл (${command.payload.action}): ${command.payload.path}`;
+    default:
+      return command.type;
   }
-  return false;
 }

@@ -10,6 +10,7 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { AvatarManager, DEFAULT_AVATAR_ID } from "../engine/AvatarManager";
 import { AvatarManifest } from "../types/avatar";
 import { UnifiedBrain, AIProvider } from "../brain";
+import { DEFAULT_PERSONA } from "../brain/common";
 import { PermissionMode } from "../types/commands";
 import { VoicesTab } from "./voices/VoicesTab";
 import {
@@ -75,12 +76,11 @@ export const DashboardWindow: React.FC = () => {
   // Connection Test & Save State
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success?: boolean; message?: string } | null>(null);
-  const [userName, setUserName] = useState(() => localStorage.getItem("companion_user_name") || "Developer");
+  // Empty = use the OS account name (see resolveUserName in src/brain/common.ts).
+  const [userName, setUserName] = useState(() => localStorage.getItem("companion_user_name") || "");
   const [savedStatus, setSavedStatus] = useState("");
 
   // Initial Persona / Personality State
-  const DEFAULT_PERSONA =
-    "Ты милый аниме-маскот компаньон, живущий на рабочем столе пользователя. Ты игривая, теплая, милая, наблюдательная, умная и отзывчивая.";
   const [persona, setPersona] = useState(() => {
     const saved = localStorage.getItem("companion_persona");
     return saved !== null ? saved : DEFAULT_PERSONA;
@@ -425,14 +425,9 @@ export const DashboardWindow: React.FC = () => {
     }
 
     try {
-      await emit("ai-settings-changed", {
-        provider,
-        geminiApiKey,
-        geminiModelName,
-        deepseekApiKey,
-        deepseekModelName,
-        persona,
-      });
+      // Only a change signal is broadcast: every window reads keys/models from localStorage
+      // on demand, so secrets never travel through the cross-window event bus.
+      await emit("ai-settings-changed", { provider });
     } catch (err) {
       console.warn("Could not broadcast ai-settings-changed:", err);
     }
@@ -907,7 +902,7 @@ export const DashboardWindow: React.FC = () => {
                   </span>
                 </div>
                 <p className="text-[11px] text-neutral-400 font-mono mt-0.5">
-                  Пользователь: <span className="text-neutral-200">{userName}</span>
+                  Пользователь: <span className="text-neutral-200">{userName || systemContext?.profile.user_name || "—"}</span>
                 </p>
               </div>
             </div>
@@ -1194,7 +1189,7 @@ export const DashboardWindow: React.FC = () => {
                       type="text"
                       value={userName}
                       onChange={(e) => setUserName(e.target.value)}
-                      placeholder="Developer"
+                      placeholder={systemContext?.profile.user_name || "Имя из системы"}
                       className="w-full bg-black/30 border border-white/10 text-xs text-neutral-100 px-3 py-2 rounded-lg font-mono outline-none"
                     />
                   </div>

@@ -9,20 +9,12 @@ import { DeepSeekBrain, DeepSeekBrainConfig } from "./deepseek";
 import { listen } from "@tauri-apps/api/event";
 import { BrainProvider, CommandExecutor, SendPromptResult } from "./provider";
 import { PermissionMode } from "../types/commands";
+import { ChatLogMessage, SystemProfile } from "./common";
 
 export * from "./provider";
-export type { PermissionMode };
+export type { PermissionMode, SystemProfile };
 
 export type AIProvider = "gemini" | "deepseek";
-
-export interface SystemProfile {
-  os_name: string;
-  os_version: string;
-  desktop_env: string;
-  session_type: string;
-  user_name: string;
-  default_shell: string;
-}
 
 export interface UnifiedBrainConfig {
   provider?: AIProvider;
@@ -39,6 +31,9 @@ export class UnifiedBrain implements BrainProvider {
   private systemProfile?: SystemProfile;
   private unlistenPromise?: Promise<() => void>;
   private unlistenPermissionPromise?: Promise<() => void>;
+  /** Requests run one at a time so concurrent prompts can't interleave history updates. */
+  private queue: Promise<unknown> = Promise.resolve();
+  private lastUsedProvider?: AIProvider;
 
   constructor(
     config: UnifiedBrainConfig = {},
@@ -160,7 +155,7 @@ export class UnifiedBrain implements BrainProvider {
   /**
    * Synchronizes recent chat turns into both provider brains
    */
-  public syncHistory(messages: Array<{ role: "user" | "companion"; text: string }>): void {
+  public syncHistory(messages: ChatLogMessage[]): void {
     this.geminiBrain.syncHistory(messages);
     this.deepseekBrain.syncHistory(messages);
   }
@@ -175,7 +170,34 @@ export class UnifiedBrain implements BrainProvider {
     commandExecutor?: CommandExecutor,
     onThinking?: (thoughtText: string) => void
   ): Promise<SendPromptResult> {
+    const run = () => this.dispatch(rawPrompt, imageBase64, onChunk, commandExecutor, onThinking);
+    const result = this.queue.then(run, run);
+    this.queue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async dispatch(
+    rawPrompt: string,
+    imageBase64?: string,
+    onChunk?: (accumulatedText: string) => void,
+    commandExecutor?: CommandExecutor,
+    onThinking?: (thoughtText: string) => void
+  ): Promise<SendPromptResult> {
     const provider = this.getActiveProvider();
+
+    // Each provider keeps its own short-term memory. After a switch, rebuild the newly
+    // active one from the persisted chat log so the conversation continues seamlessly.
+    if (this.lastUsedProvider && this.lastUsedProvider !== provider) {
+      try {
+        const saved = JSON.parse(localStorage.getItem("companion_chat_history") || "[]");
+        if (Array.isArray(saved)) {
+          (provider === "deepseek" ? this.deepseekBrain : this.geminiBrain).syncHistory(saved);
+        }
+      } catch (e) {
+        console.warn("[UnifiedBrain] Could not resync history after provider switch:", e);
+      }
+    }
+    this.lastUsedProvider = provider;
 
     if (provider === "deepseek") {
       return await this.deepseekBrain.sendPrompt(

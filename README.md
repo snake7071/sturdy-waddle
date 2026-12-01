@@ -83,7 +83,7 @@ The mascot accepts natural-language commands (Russian and English are both handl
   - **DeepSeek** (OpenAI-compatible SSE streaming against a configurable Base URL, default `https://api.deepseek.com`): `deepseek-chat` (DeepSeek-V3, tools + vision) and `deepseek-reasoner` (DeepSeek-R1, streaming `reasoning_content` surfaced as "thinking").
 - **On-demand vision (screen capture)**:
   - Native Rust capture using `xcap` and `image`: picks the monitor of the focused window, falling back to the primary then the first monitor; downscales the longest edge to 1080p, encodes JPEG (~70% quality), and returns Base64.
-  - Vision Mode toggle in the mascot chat bar, plus **automatic vision detection** for visual queries (e.g. "покажи", "где", "обведи", "что на экране").
+  - Vision Mode toggle in the mascot chat bar, plus **automatic vision detection** when the user explicitly talks about the screen (e.g. "что на экране", "видишь", "скрин", "обведи"). For vaguer questions the model calls `capture_screen` itself only if it needs to look.
   - Drag-and-drop an image onto the mascot to analyze it.
 
 ### 3. Tool / Function Calling
@@ -92,8 +92,8 @@ Both providers declare the same logical toolset (Gemini `functionDeclarations` a
 
 | Tool | Description |
 | --- | --- |
-| `open_url` | Open a URL in the default browser (protocol-validated). |
-| `launch_app` | Launch an installed app, or the abstract `browser` / `terminal` entities. `terminal` runs the command in a persistent, non-closing console. |
+| `open_url` | Open a URL in the default browser. Only `http(s)` and `mailto` are allowed; `file://` needs `full` mode; other schemes are rejected. |
+| `launch_app` | Launch an installed app, or the abstract `browser` / `terminal` entities. `terminal` runs the command in a persistent, non-closing console. Terminal commands and program arguments need approval (see [Permission Modes](#permission-modes)). |
 | `window_perch` | Move the mascot to perch on the focused window. |
 | `capture_screen` | Take a live screenshot and attach it to the next model turn. |
 | `set_timer` | Schedule a desktop reminder spoken by the mascot. |
@@ -102,6 +102,8 @@ Both providers declare the same logical toolset (Gemini `functionDeclarations` a
 | `hide_companion` | Hide the mascot into the system tray. |
 | `draw_on_screen` | Draw SAO-HUD vector annotations on the transparent overlay. |
 | `clear_screen_annotations` | Dismiss all active on-screen annotations. |
+
+Every tool call gets exactly one result back (unknown tools get an error result), so the conversation stays valid for both APIs. Tool output is redacted and truncated (8 000 chars) before it reaches the model; shell commands time out after 60 s and their output is capped at 16 KB each for stdout/stderr.
 
 In `safe` mode the `execute_shell` tool is removed from the declarations entirely; in `ask` mode it triggers an inline approval prompt in the mascot bubble.
 
@@ -121,14 +123,17 @@ In `safe` mode the `execute_shell` tool is removed from the declarations entirel
   - macOS: scans `.app` bundles and reads `CFBundleIdentifier` / `CFBundleDisplayName`.
   - Results are upserted into SQLite for fast fuzzy lookup, with on-the-fly re-indexing for newly installed apps.
 - **Persistent terminal execution**: detects `$TERMINAL`, `xdg-terminal-exec`, `x-terminal-emulator`, or a known terminal (`kitty`, `alacritty`, `foot`, `wezterm`, `konsole`, `gnome-terminal`, `xfce4-terminal`, `mate-terminal`, `xterm`), and keeps the session open after the command finishes.
-- **URL dispatch**: `gio open` / `xdg-open` (Linux), `cmd /c start` (Windows), `open` (macOS).
+- **URL dispatch**: `gio open` / `xdg-open` (Linux), `rundll32 url.dll,FileProtocolHandler` (Windows, no `cmd.exe` parsing), `open` (macOS).
+- **No shell fallback for app launches**: app names and arguments are never passed through `sh -c`. Binaries that are not in the desktop-app index (found only in `$PATH`) can be launched only in `full` mode.
 
 ### 6. Long-Term Memory
 
 - Local embedded **SQLite** (`rusqlite`, bundled) at `companion_memory.db` in the app data directory.
 - Stores user preferences, facts, project notes, dialog summaries, and the installed-app index (see [schema](#long-term-memory-schema)).
-- On each request the brain fetches relevant context via `get_relevant_memory_context` and injects it into the system prompt with strict "obey remembered rules" instructions.
-- A short-term conversation sliding window (20–25 turns) is compacted into a stored summary when it fills up, animating a "Уплотняю память…" glitch on the mascot.
+- The model saves memories with `save_memory`, only for things the user said directly. The store accepts only the `preference` / `profile` / `fact` / `project` / `summary` categories and caps content at 500 characters (2 000 for summaries).
+- On each request the brain fetches relevant context via `get_relevant_memory_context`: up to 20 preferences/profile entries, plus up to 8 facts/projects/summaries ranked by keyword match. Matching uses Unicode lowercasing and light prefix stemming, so "Проекта" matches "проект". The block goes into the system prompt inside `<long_term_memory>` and is framed as data about the user, not instructions. It cannot grant permissions or change the security mode.
+- The short-term window (20 turns for DeepSeek, 25 for Gemini) is compacted **after** a reply is delivered. Older turns are folded into one rolling summary that is kept in the system prompt and *updated* on each compaction. The last 30 summaries are also stored in SQLite.
+- The brain processes one request at a time, so concurrent prompts (e.g. typing while an image is analyzed) can't corrupt history. Switching provider mid-conversation rebuilds the new provider's history from the chat log.
 
 ### 7. Dashboard
 
@@ -154,7 +159,10 @@ See [Husk Mode IPC Protocol](#husk-mode-ipc-protocol) for the JSON payload.
 ### 9. Security, Permissions & Privacy
 
 - **Permission modes** gate shell execution and destructive actions (see [Permission Modes](#permission-modes)).
-- **Privacy redaction** (`sanitizer.ts`): before any prompt is sent to an LLM, it is scrubbed of API keys (Google/OpenAI/Anthropic/GitHub/AWS), bearer tokens, JWTs, sensitive environment-variable assignments, database connection strings, SSH private keys, and user home directory paths.
+- **Privacy redaction** (`sanitizer.ts`): it scrubs API keys (Google, OpenAI-style `sk-…` including DeepSeek, Anthropic, Groq, GitHub, AWS), bearer tokens, JWTs, sensitive environment-variable assignments, passwords stated in text ("пароль: …"), database connection strings, SSH private keys, and user home directory paths. It applies to every text that leaves the machine: the prompt, the restored chat history, tool output and recalled memory. Screenshots are not redacted.
+- API keys are never broadcast between windows; the `ai-settings-changed` event carries only the provider.
+- The DeepSeek base URL must be `https://` (plain `http://` is allowed only for localhost), because the API key is sent to it.
+- The Husk socket is created with `0600` permissions.
 - **Hyprland integration** (`ensure_hyprland_rules`): on Linux Wayland/Hyprland, the app auto-appends floating/pinned/no-shadow window rules for the mascot, dashboard, and overlay windows, and reloads the config.
 
 ### 10. Voice (TTS & Dictation)
@@ -440,8 +448,8 @@ VITE_DEEPSEEK_API_KEY=
 
 | Mode | Behavior |
 | --- | --- |
-| `safe` | Harmless tools (`launch_app`, `open_url`, `save_memory`, `window_perch`, `set_timer`, `capture_screen`, `draw_on_screen`, `hide_companion`) run automatically. `execute_shell` is removed from the tool declarations and shell execution is blocked at both the frontend and Rust layers. |
-| `ask` (default) | Harmless tools run automatically; `execute_shell` and destructive actions show an `Allow` / `Deny` approval prompt in the mascot bubble before running. |
+| `safe` | Harmless tools (`launch_app` **without arguments**, `open_url`, `save_memory`, `window_perch`, `set_timer`, `capture_screen`, `draw_on_screen`, `hide_companion`) run automatically. `execute_shell` is removed from the tool declarations. Shell execution, terminal commands and launching programs with arguments are blocked in both the frontend and Rust (`check_launch_policy`). |
+| `ask` (default) | Harmless tools run automatically. `execute_shell`, terminal commands and `launch_app` with arguments show an `Allow` / `Deny` prompt. The prompt displays the **exact command**; the model's explanation is shown separately. |
 | `full` | Everything — including shell commands — runs autonomously without confirmation. The dashboard flags this mode as high-risk. |
 
 The mode is stored in `localStorage` (`companion_permission_mode`), synced to the Rust backend via `set_permission_mode`, and broadcast to all windows via the `permission-mode-changed` event.
@@ -512,13 +520,10 @@ SQLite database `companion_memory.db` (app data directory), created by `MemorySt
 
 | Table | Purpose |
 | --- | --- |
-| `memories` | Unified master store (`key` unique, `category`, `content`, `tags` JSON, `updated_at`). |
-| `user_profile` | Synced from `preference`/`profile` categories. |
-| `facts` | Synced from `fact` category. |
-| `project_notes` | Synced from `project` category. |
+| `memories` | Single store for all memories (`key` unique, `category`, `content`, `tags` JSON, `updated_at`). |
 | `installed_apps` | XDG/`.lnk`/`.app` index (`id`, `display_name`, `exec_cmd`, `keywords`, `icon`, `desktop_file_path`). |
 
-Categories in use: `preference`, `profile`, `fact`, `project`, `summary` (compaction output), and `system` (index timestamp). `get_relevant_context` always includes recent preferences/rules and keyword-matches facts for the current query.
+Categories in use: `preference`, `profile`, `fact`, `project`, `summary` (compaction output), and the internal `system` (index timestamp, hidden from the Dashboard). The old `user_profile` / `facts` / `project_notes` tables only held copies of `memories` and are dropped on startup.
 
 ---
 
@@ -533,8 +538,8 @@ Runtime settings live in `localStorage` (the Rust core stores only the memory da
 | `gemini_model_name` / `deepseek_model_name` | Selected model |
 | `gemini_thinking_budget` | Gemini CoT thinking budget |
 | `deepseek_base_url` | DeepSeek API base URL |
-| `companion_user_name` | User handle used in the system prompt |
-| `companion_persona` | Custom character/persona (empty = memory-driven) |
+| `companion_user_name` | How the companion addresses the user (empty = OS account name) |
+| `companion_persona` | Custom character/persona (unset = built-in default, empty = memory-driven) |
 | `companion_permission_mode` | `safe` \| `ask` \| `full` |
 | `companion_shortcuts` | JSON map of global shortcuts |
 | `companion_mascot_scale` | Mascot scale (0.5–3.0) |
@@ -550,6 +555,12 @@ Runtime settings live in `localStorage` (the Rust core stores only the memory da
 ---
 
 ## Testing & Verification
+
+Run the frontend unit tests (redaction, approval rules, tool mapping, history and compaction, system prompt):
+
+```bash
+npm test
+```
 
 Type-check and build the frontend:
 

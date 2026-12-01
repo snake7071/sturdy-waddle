@@ -11,7 +11,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AvatarStateMachine, AvatarState, StateContext } from "../engine/AvatarStateMachine";
 import { MascotSpriteRenderer } from "../engine/MascotSpriteRenderer";
 import { UnifiedBrain } from "../brain";
-import { CompanionCommand, isDestructiveCommand, PermissionMode } from "../types/commands";
+import {
+  CompanionCommand,
+  PermissionMode,
+  describeCommandForApproval,
+  requiresApproval,
+} from "../types/commands";
 import { getVoiceEngine } from "../voice/engine";
 import { getVoiceSettings, saveVoiceSettings } from "../voice/settings";
 import { warmupActiveVoice } from "../voice/registry";
@@ -36,6 +41,8 @@ export interface ChatHistoryMessage {
   role: "user" | "companion";
   text: string;
   timestamp: number;
+  /** Error notices are shown in the chat but never replayed to the model as dialogue. */
+  kind?: "error";
 }
 
 /**
@@ -190,19 +197,34 @@ export const MascotWindow: React.FC = () => {
     const saved = localStorage.getItem("companion_permission_mode");
     return saved === "safe" || saved === "full" ? saved : "ask";
   });
-  const [pendingApproval, setPendingApproval] = useState<{
+  // The brain's tool executor is a closure created when a request starts; reading the mode
+  // through a ref makes a mid-request switch (e.g. to 'safe') take effect immediately.
+  const permissionModeRef = useRef(permissionMode);
+  permissionModeRef.current = permissionMode;
+  const [pendingApproval, setPendingApprovalState] = useState<{
     command: CompanionCommand;
     resolve: (res: { success: boolean; output: string }) => void;
   } | null>(null);
+  const pendingApprovalRef = useRef<typeof pendingApproval>(null);
+  const setPendingApproval = (next: typeof pendingApproval) => {
+    // Never silently drop an unresolved approval: that would hang the request forever.
+    const prev = pendingApprovalRef.current;
+    if (prev && next && prev !== next) {
+      prev.resolve({ success: false, output: "Superseded by another approval request; not executed." });
+    }
+    pendingApprovalRef.current = next;
+    setPendingApprovalState(next);
+  };
 
   const brainRef = useRef<UnifiedBrain | null>(null);
 
-  const appendToHistory = (role: "user" | "companion", text: string) => {
+  const appendToHistory = (role: "user" | "companion", text: string, kind?: "error") => {
     const msg: ChatHistoryMessage = {
       id: `${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       role,
       text,
       timestamp: Date.now(),
+      ...(kind ? { kind } : {}),
     };
     setChatHistory((prev) => {
       const next = [...prev, msg].slice(-100);
@@ -344,9 +366,11 @@ export const MascotWindow: React.FC = () => {
     const prompt = inputText.trim();
     let useVision = isVisionMode;
     if (!useVision) {
-      // Auto-detect visual queries so the user doesn't have to manually toggle Vision Mode every single time
+      // Auto-attach a screenshot only when the user explicitly talks about the screen. Vaguer
+      // requests ("где…", "найди…") no longer upload the screen by default: the model can call
+      // capture_screen itself when it actually needs to look.
       const isVisualQuery =
-        /(видишь|на экране|покажи|где|обведи|найди|вкладк|кнопк|окно|скрин|экран|посмотри|глянь|вторая|третья|первая|квадрат|круг|стрелк)/i.test(
+        /(видишь|на экране|экран|скрин|посмотри|глянь|обведи)/i.test(
           prompt
         );
       if (isVisualQuery) {
@@ -430,7 +454,7 @@ export const MascotWindow: React.FC = () => {
       let warning = err?.message || "AI сервер перегружен. Повторите запрос через несколько секунд.";
       warning = warning.replace(/^Error:\s*/i, "").replace(/\{.*?\}|\[.*?\]/g, "").trim();
       console.warn("[MascotWindow] Handled prompt error:", warning);
-      appendToHistory("companion", warning);
+      appendToHistory("companion", warning, "error");
       fsm.triggerError(warning, 4000);
     } finally {
       if (fsm.getState() === "working") {
@@ -485,9 +509,10 @@ export const MascotWindow: React.FC = () => {
   const handleCommandDispatch = async (
     command: CompanionCommand
   ): Promise<{ success: boolean; output: string }> => {
-    // 1. Safe Mode: Strictly block shell execution and destructive operations
-    if (permissionMode === "safe") {
-      if (command.type === "execute_shell" || isDestructiveCommand(command)) {
+    const mode = permissionModeRef.current;
+    // 1. Safe Mode: Strictly block shell execution and anything that could run arbitrary code
+    if (mode === "safe") {
+      if (requiresApproval(command)) {
         fsm.triggerError("Действие заблокировано: в режиме Safe выполнение команд отключено.", 4000);
         return {
           success: false,
@@ -497,15 +522,11 @@ export const MascotWindow: React.FC = () => {
     }
 
     // 2. Ask Mode (Default): shell commands and destructive actions trigger needs_approval
-    if (permissionMode === "ask") {
-      if (command.type === "execute_shell" || isDestructiveCommand(command)) {
+    if (mode === "ask") {
+      if (requiresApproval(command)) {
         return new Promise<{ success: boolean; output: string }>((resolve) => {
           setPendingApproval({ command, resolve });
-          const desc =
-            command.type === "execute_shell"
-              ? (command.payload.explanation || command.payload.command)
-              : "Действие требует подтверждения!";
-          fsm.triggerNeedsApproval(`Требуется подтверждение: ${desc}`);
+          fsm.triggerNeedsApproval(`Требуется подтверждение: ${describeCommandForApproval(command)}`);
         });
       }
     }
@@ -619,10 +640,7 @@ export const MascotWindow: React.FC = () => {
           };
         }
       } else if (command.type === "hide_companion") {
-        const farewell = "Хорошо, скрываюсь! Нажмите на иконку в трее или горячую клавишу, чтобы вернуть меня.";
-        appendToHistory("companion", farewell);
-        fsm.triggerSpeech(farewell, 3000);
-        void getVoiceEngine().speakReply(farewell);
+        // The model's own reply is shown/spoken as the farewell; hide shortly after it.
         setTimeout(async () => {
           try {
             await invoke("hide_mascot");
@@ -630,7 +648,7 @@ export const MascotWindow: React.FC = () => {
             const appWindow = getCurrentWindow();
             await appWindow.hide();
           }
-        }, 1200);
+        }, 2500);
         return { success: true, output: "Companion mascot hidden into tray." };
       } else if (command.type === "draw_on_screen") {
         try {
@@ -1362,11 +1380,15 @@ export const MascotWindow: React.FC = () => {
             <p className="text-neutral-400 text-[11px] mb-2 font-mono">
               Action: <span className="text-neutral-200">{pendingApproval.command.type}</span>
             </p>
-            <p className="text-neutral-300 text-[11px] leading-relaxed">
-              {pendingApproval.command.type === "execute_shell"
-                ? (pendingApproval.command as any).payload.explanation || (pendingApproval.command as any).payload.command
-                : "Компаньон запросил системное действие."}
-            </p>
+            <pre className="text-neutral-100 text-[11px] leading-relaxed font-mono whitespace-pre-wrap break-all bg-black/30 rounded-sm px-2 py-1 max-h-32 overflow-auto">
+              {describeCommandForApproval(pendingApproval.command)}
+            </pre>
+            {pendingApproval.command.type === "execute_shell" &&
+              pendingApproval.command.payload.explanation && (
+                <p className="text-neutral-400 text-[10px] mt-1.5 italic">
+                  Пояснение модели: {pendingApproval.command.payload.explanation}
+                </p>
+              )}
           </div>
           <div className="flex gap-2 justify-end mt-3 pt-2 border-t border-white/10">
             <button
