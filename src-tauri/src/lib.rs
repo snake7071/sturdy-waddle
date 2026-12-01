@@ -3,6 +3,7 @@
 
 pub mod brain;
 pub mod hands;
+pub mod hitbox;
 pub mod husk;
 pub mod ipc;
 pub mod voice;
@@ -196,26 +197,17 @@ fn update_global_shortcuts(
 #[tauri::command]
 fn set_mascot_scale(app: tauri::AppHandle, scale: f64) -> Result<(), String> {
     let clamped_scale = scale.clamp(0.5, 3.0);
-    let base_w = 380.0;
-    let base_h = 520.0;
-    let width = (base_w * clamped_scale).round();
-    let height = (base_h * clamped_scale).round();
 
-    if let Some(mascot) = app.get_webview_window("mascot") {
-        let _ = mascot.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-    }
-
-    #[cfg(target_os = "linux")]
-    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
-        let _ = std::process::Command::new("hyprctl")
-            .args([
-                "eval",
-                &format!(
-                    "return hl.dispatch(hl.dsp.window.resize({{ x = {}, y = {}, \"exact\" }}))",
-                    width as i32, height as i32
-                ),
-            ])
-            .output();
+    // Where the app can move/resize its window, the mascot frontend fits the
+    // window to its content (hitbox::set_mascot_viewport) as soon as it gets the
+    // event below. Otherwise grow the window to the full stage.
+    if !hitbox::viewport_supported() {
+        // Must match STAGE_W/STAGE_H in src/mascot/scale.ts.
+        let width = (380.0 * clamped_scale).round();
+        let height = (620.0 * clamped_scale).round();
+        if let Some(mascot) = app.get_webview_window("mascot") {
+            let _ = mascot.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+        }
     }
 
     let _ = app.emit("mascot-scale-changed", clamped_scale);
@@ -256,6 +248,12 @@ hl.window_rule({match = {class = "^(companion)$", title = "^(Companion Dashboard
             // Existing mascot block predates the border-removal rule; append just the missing one.
             companion_rules.push_str(r#"
 hl.window_rule({match = {class = "^(companion)$", title = "^(Companion Mascot)$" }, border_size = 0})
+"#);
+        }
+        if !existing.contains("Companion Mascot)$\" }, no_anim") {
+            // The mascot window is resized/moved to fit its content; animating that reads as jitter.
+            companion_rules.push_str(r#"
+hl.window_rule({match = {class = "^(companion)$", title = "^(Companion Mascot)$" }, no_anim = true})
 "#);
         }
         if !existing.contains("Screen Annotation Overlay") {
@@ -411,13 +409,19 @@ pub fn run() {
             // Native voice state (holds the speaking child process)
             app.manage(voice::VoiceState::default());
 
+            // Mascot input hit region (click-through outside the visible UI)
+            app.manage(hitbox::HitRegionState::default());
+            app.manage(hitbox::ViewportState::default());
+            #[cfg(not(target_os = "linux"))]
+            hitbox::spawn_cursor_poller(app.handle().clone(), "mascot");
+
             #[cfg(target_os = "linux")]
             ensure_hyprland_rules();
 
             if let Some(mascot) = app.get_webview_window("mascot") {
                 let _ = mascot.set_size(tauri::Size::Logical(tauri::LogicalSize {
                     width: 380.0,
-                    height: 520.0,
+                    height: 620.0,
                 }));
             }
 
@@ -573,6 +577,8 @@ pub fn run() {
             voice::rvc::voice_runtime_status,
             voice::rvc::voice_runtime_install,
             voice::rvc::voice_runtime_remove,
+            hitbox::set_hit_region,
+            hitbox::set_mascot_viewport,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

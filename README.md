@@ -63,11 +63,12 @@ The mascot accepts natural-language commands (Russian and English are both handl
 
 ### 1. Desktop Mascot & Avatars
 
-- **Transparent overlay window**: borderless, frameless, always-on-top, with dynamic click-through.
+- **Transparent overlay window**: borderless, frameless, always-on-top, and only as large as what it shows. The UI is laid out once at base size on a fixed 380×620 "stage" and scaled as a whole, and `useHitRegion` fits the native window to the bounding box of the visible elements (`data-hitbox`) — it grows when the speech bubble, chat bar or action rail appear and shrinks back around the sprite afterwards, keeping the character anchored on screen (`set_mascot_viewport`; Hyprland via `hyprctl eval`, X11/Windows/macOS natively). The same rectangles (with the sprite's alpha silhouette) are also set as the window's input region (`set_hit_region`), so compositors that honour input regions pass clicks through transparent gaps too. Set `COMPANION_HITBOX_DEBUG=1` to log the regions.
 - **Physics & window interactions**: native drag via `startDragging`, window perching on the active/focused window, and animated sprite states.
 - **Sprite state machine** (`AvatarStateMachine`): `idle`, `talking`, `working`, `error`, `needs_approval`, `glitch`, `perched`, and `dragging`, with a subscription API that drives the UI.
 - **Speech bubble**: typewriter-style streaming tokens, an adaptive "talking" animation duration, a close button, and inline `Allow` / `Deny` approval actions.
-- **Control rail**: a right-click on the mascot toggles the vertical action rail (chat, history, perch, dashboard, minimize-to-tray). It auto-hides while idle.
+- **Control rail**: a right-click on the mascot toggles the vertical action rail (chat, history, perch, size, dashboard, minimize-to-tray), which hugs the character's visible right edge. It auto-hides while idle. The speech bubble, history and approval panels sit above the character, the chat bar under its feet.
+- **Mascot size** (50%–250%): everything (sprite, buttons, bubble, chat) scales together and the character's feet stay put on screen. Adjust with **Ctrl + mouse wheel** over the character, **Ctrl + = / Ctrl + − / Ctrl + 0**, the rail's **Size** popover (slider, −/+, reset), or the dashboard slider — all kept in sync and persisted in `companion_mascot_scale`.
 - **Avatars** (`AvatarManager`):
   - Two built-in avatars: an animated GIF mascot and a procedural SVG "Aoi" anime companion with per-state expressions (idle/talking/working/error/needs_approval/glitch).
   - Custom avatars: upload a single image/GIF or a 4-sprite set (`idle`, `talking`, `working`, `error`) with automatic slot detection from filenames.
@@ -132,7 +133,7 @@ In `safe` mode the `execute_shell` tool is removed from the declarations entirel
 - **AI Providers** tab: provider toggle, masked API keys with show/hide, model dropdowns, Gemini thinking budget, DeepSeek Base URL, connection ping (latency in ms), user handle, and persona.
 - **Security & permissions**: `safe` / `ask` / `full` mode selector.
 - **Hotkeys**: per-action keyboard capture.
-- **Wayland/HiDPI mascot scaling** (75%–200%).
+- **Mascot size**: 50%–250% slider and presets, synced live with the on-mascot controls.
 - **System context & app indexer**: OS profile and manual index refresh.
 - **Advanced settings**: temperature and max output tokens (collapsible).
 - **Avatars** tab: inventory grid, equipping, and custom sprite/GIF import.

@@ -12,6 +12,15 @@ import { AvatarManifest } from "../types/avatar";
 import { UnifiedBrain, AIProvider } from "../brain";
 import { PermissionMode } from "../types/commands";
 import { VoicesTab } from "./voices/VoicesTab";
+import {
+  MASCOT_SCALE_MIN,
+  MASCOT_SCALE_MAX,
+  MASCOT_SCALE_STEP,
+  SPRITE_SIZE,
+  clampMascotScale,
+  loadMascotScale,
+  saveMascotScale,
+} from "../mascot/scale";
 
 interface MemoryItem {
   id?: number;
@@ -134,26 +143,32 @@ export const DashboardWindow: React.FC = () => {
   };
 
   // Mascot & Wayland Display Scaling State
-  const [mascotScale, setMascotScale] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem("companion_mascot_scale");
-      return saved ? Math.max(0.5, Math.min(3.0, parseFloat(saved))) : 1.0;
-    } catch {
-      return 1.0;
-    }
-  });
+  const [mascotScale, setMascotScale] = useState<number>(() => loadMascotScale());
 
   const handleScaleChange = async (newScale: number) => {
-    const clamped = Math.max(0.5, Math.min(3.0, Math.round(newScale * 100) / 100));
+    const clamped = clampMascotScale(newScale);
     setMascotScale(clamped);
+    saveMascotScale(clamped);
     try {
-      localStorage.setItem("companion_mascot_scale", clamped.toString());
+      // Rust broadcasts `mascot-scale-changed` to every window.
       await invoke("set_mascot_scale", { scale: clamped });
-      await emit("mascot-scale-changed", clamped);
     } catch (err) {
       console.warn("Failed to update mascot scale:", err);
     }
   };
+
+  // Keep the slider in sync when the size is changed on the mascot itself
+  // (rail popover, Ctrl+wheel, Ctrl+=/-).
+  useEffect(() => {
+    const unlisten = listen<number>("mascot-scale-changed", (event) => {
+      if (typeof event.payload === "number" && !isNaN(event.payload)) {
+        setMascotScale(clampMascotScale(event.payload));
+      }
+    });
+    return () => {
+      unlisten.then((f) => f());
+    };
+  }, []);
 
   // Memory Editor State
   const [memoryQuery, setMemoryQuery] = useState("");
@@ -405,7 +420,6 @@ export const DashboardWindow: React.FC = () => {
 
     try {
       await invoke("set_mascot_scale", { scale: mascotScale });
-      await emit("mascot-scale-changed", mascotScale);
     } catch (err) {
       console.warn("Could not update mascot scale:", err);
     }
@@ -1411,10 +1425,10 @@ export const DashboardWindow: React.FC = () => {
               <div className="space-y-3 pt-2">
                 <div className="flex items-center justify-between">
                   <div className="text-[11px] font-mono font-bold tracking-widest uppercase text-neutral-400">
-                    // WAYLAND / HIDPI MASCOT SCALING
+                    // РАЗМЕР КОМПАНЬОНА
                   </div>
                   <span className="text-xs font-mono text-neutral-200">
-                    {Math.round(mascotScale * 100)}% ({Math.round(320 * mascotScale)}×{Math.round(400 * mascotScale)}px)
+                    {Math.round(mascotScale * 100)}% ({Math.round(SPRITE_SIZE * mascotScale)}px)
                   </span>
                 </div>
 
@@ -1446,13 +1460,18 @@ export const DashboardWindow: React.FC = () => {
 
                 <input
                   type="range"
-                  min="0.5"
-                  max="2.5"
-                  step="0.05"
+                  min={MASCOT_SCALE_MIN}
+                  max={MASCOT_SCALE_MAX}
+                  step={MASCOT_SCALE_STEP}
                   value={mascotScale}
                   onChange={(e) => handleScaleChange(parseFloat(e.target.value))}
                   className="w-full accent-[#EBA821] cursor-pointer mt-1"
                 />
+                <p className="text-[10px] text-neutral-500 leading-relaxed">
+                  Масштабируется весь компаньон: персонаж, кнопки, пузырь и чат. Прямо на рабочем столе —
+                  Ctrl + колесо мыши над персонажем, Ctrl + = / Ctrl + − / Ctrl + 0 или кнопка «Размер» в
+                  боковом меню.
+                </p>
               </div>
 
               {/* Flat Section 7: System Profile & App Indexer */}
