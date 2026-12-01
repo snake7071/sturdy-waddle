@@ -5,6 +5,7 @@ pub mod brain;
 pub mod hands;
 pub mod husk;
 pub mod ipc;
+pub mod voice;
 
 use brain::MemoryStore;
 use hands::create_os_controller;
@@ -376,6 +377,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(shortcut_plugin.build())
         .manage(ShortcutStateMap(shortcut_map.clone()))
         .setup(move |app| {
@@ -405,6 +407,9 @@ pub fn run() {
                 memory_store: memory_store.clone(),
                 pending_annotation: Arc::new(Mutex::new(None)),
             });
+
+            // Native voice state (holds the speaking child process)
+            app.manage(voice::VoiceState::default());
 
             #[cfg(target_os = "linux")]
             ensure_hyprland_rules();
@@ -544,6 +549,30 @@ pub fn run() {
             draw_on_screen,
             take_pending_annotation,
             clear_screen_annotations,
+            voice::tts_available,
+            voice::tts_piper_available,
+            voice::tts_piper_setup,
+            voice::tts_speak,
+            voice::tts_stop,
+            voice::download::voice_download_cancel,
+            voice::registry::voice_list,
+            voice::registry::voice_update,
+            voice::registry::voice_delete,
+            voice::registry::voice_synthesize,
+            voice::registry::voice_warmup,
+            voice::audio::voice_play,
+            voice::audio::voice_play_url,
+            voice::audio::voice_stop,
+            voice::audio::voice_discard,
+            voice::registry::voice_install_piper,
+            voice::registry::voice_import,
+            voice::registry::voice_import_url,
+            voice::registry::voice_search_hf,
+            voice::registry::voice_hf_model,
+            voice::registry::voice_install_hf,
+            voice::rvc::voice_runtime_status,
+            voice::rvc::voice_runtime_install,
+            voice::rvc::voice_runtime_remove,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

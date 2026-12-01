@@ -11,6 +11,7 @@ import { AvatarManager, DEFAULT_AVATAR_ID } from "../engine/AvatarManager";
 import { AvatarManifest } from "../types/avatar";
 import { UnifiedBrain, AIProvider } from "../brain";
 import { PermissionMode } from "../types/commands";
+import { VoicesTab } from "./voices/VoicesTab";
 
 interface MemoryItem {
   id?: number;
@@ -30,7 +31,7 @@ interface HuskLog {
 }
 
 export const DashboardWindow: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<"settings" | "avatars" | "memory" | "husk">("settings");
+  const [activeTab, setActiveTab] = useState<"settings" | "voices" | "avatars" | "memory" | "husk">("settings");
 
   // Multi-Provider AI State
   const [provider, setProvider] = useState<AIProvider>(() => {
@@ -789,6 +790,14 @@ export const DashboardWindow: React.FC = () => {
                 ),
               },
               {
+                id: "voices",
+                label: "Голоса",
+                sub: "Дикторы и персонажи",
+                icon: (
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 18.75a6 6 0 006-6v-1.5m-6 7.5a6 6 0 01-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 01-3-3V4.5a3 3 0 116 0v8.25a3 3 0 01-3 3z" />
+                ),
+              },
+              {
                 id: "avatars",
                 label: "Аватары и скины",
                 sub: "Выбор персонажа",
@@ -1386,7 +1395,19 @@ export const DashboardWindow: React.FC = () => {
                 </div>
               </div>
 
-              {/* Flat Section 6: Wayland / HiDPI Scaling */}
+              {/* Voice settings moved to the "Голоса" tab */}
+              <div className="flex items-center justify-between gap-3 pt-2 text-[11px] text-neutral-400">
+                <span>Голос, каталог дикторов и голоса персонажей — во вкладке «Голоса».</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("voices")}
+                  className="shrink-0 px-2.5 py-1 rounded border border-white/10 bg-white/5 hover:bg-white/10 text-neutral-200 font-mono text-[10px]"
+                >
+                  ОТКРЫТЬ
+                </button>
+              </div>
+
+              {/* Flat Section 7: Wayland / HiDPI Scaling */}
               <div className="space-y-3 pt-2">
                 <div className="flex items-center justify-between">
                   <div className="text-[11px] font-mono font-bold tracking-widest uppercase text-neutral-400">
@@ -1588,6 +1609,11 @@ export const DashboardWindow: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* =========================================================================
+              Tab: Voices
+              ========================================================================= */}
+          {activeTab === "voices" && <VoicesTab />}
 
           {/* =========================================================================
               Tab 2: Avatars & Equipment

@@ -12,6 +12,10 @@ import { AvatarStateMachine, AvatarState, StateContext } from "../engine/AvatarS
 import { MascotSpriteRenderer } from "../engine/MascotSpriteRenderer";
 import { UnifiedBrain } from "../brain";
 import { CompanionCommand, isDestructiveCommand, PermissionMode } from "../types/commands";
+import { getVoiceEngine } from "../voice/engine";
+import { getVoiceSettings, saveVoiceSettings } from "../voice/settings";
+import { warmupActiveVoice } from "../voice/registry";
+import { isSTTSupported, SpeechRecognizer, defaultSTTLanguage } from "../voice/stt";
 
 export interface ChatHistoryMessage {
   id: string;
@@ -62,6 +66,18 @@ export const MascotWindow: React.FC = () => {
   // Control rail visibility: hidden while idle so only the mascot sprite is on screen.
   // Toggled explicitly with a right-click on the mascot; also shown while a panel is open.
   const [showControls, setShowControls] = useState(false);
+
+  // Voice (TTS playback) and dictation (STT) state.
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => getVoiceSettings().enabled);
+  const [isListening, setIsListening] = useState(false);
+  const [sttAvailable] = useState<boolean>(() => isSTTSupported());
+  const recognizerRef = useRef<SpeechRecognizer | null>(null);
+
+  // The "talking" sprite follows the actual audio when a voice is playing.
+  useEffect(
+    () => getVoiceEngine().onSpeakingChange((speaking) => (speaking ? fsm.startVoice() : fsm.stopVoice())),
+    [fsm]
+  );
 
   const toggleControls = useCallback(() => {
     setShowControls((prev) => !prev);
@@ -179,6 +195,19 @@ export const MascotWindow: React.FC = () => {
       }
     });
 
+    // Character voices need a few seconds to load — do it before the first reply.
+    warmupActiveVoice(getVoiceSettings());
+    const unlistenVoicePromise = listen("voice-settings-changed", () => {
+      const next = getVoiceSettings();
+      setVoiceEnabled(next.enabled);
+      warmupActiveVoice(next);
+    });
+
+    const handleVoiceSettingsEvent = () => {
+      setVoiceEnabled(getVoiceSettings().enabled);
+    };
+    window.addEventListener("voice-settings-changed", handleVoiceSettingsEvent);
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "F12") {
         e.preventDefault();
@@ -187,6 +216,7 @@ export const MascotWindow: React.FC = () => {
         if (hasActiveAnnotationsRef.current) {
           handleClearAnnotations();
         }
+        getVoiceEngine().stop();
         setIsInputOpen(false);
         setIsHistoryOpen(false);
       }
@@ -200,7 +230,11 @@ export const MascotWindow: React.FC = () => {
       unlistenClearAnnotationsPromise.then((f) => f());
       unlistenHistoryPromise.then((f) => f());
       unlistenScalePromise.then((f) => f());
+      unlistenVoicePromise.then((f) => f());
+      window.removeEventListener("voice-settings-changed", handleVoiceSettingsEvent);
       window.removeEventListener("keydown", handleKeyDown);
+      recognizerRef.current?.abort();
+      getVoiceEngine().stop();
       if (annotationTimeoutRef.current) {
         clearTimeout(annotationTimeoutRef.current);
       }
@@ -236,6 +270,7 @@ export const MascotWindow: React.FC = () => {
       const ack = "Хорошо, скрываюсь! Нажмите на иконку в трее, чтобы вернуть меня.";
       appendToHistory("companion", ack);
       fsm.triggerSpeech(ack, 3000);
+      void getVoiceEngine().speakReply(ack);
       setTimeout(async () => {
         try {
           await invoke("hide_mascot");
@@ -288,9 +323,11 @@ export const MascotWindow: React.FC = () => {
       if (result.responseText) {
         appendToHistory("companion", result.responseText);
         fsm.triggerSpeech(result.responseText, speechDurationForText(result.responseText));
+        void getVoiceEngine().speakReply(result.responseText);
       } else {
         appendToHistory("companion", "Готово.");
         fsm.triggerSpeech("Готово.", 3000);
+        void getVoiceEngine().speakReply("Готово.");
       }
     } catch (err: any) {
       let warning = err?.message || "AI сервер перегружен. Повторите запрос через несколько секунд.";
@@ -304,6 +341,49 @@ export const MascotWindow: React.FC = () => {
       }
     }
   };
+
+  const toggleVoice = useCallback(() => {
+    const nextEnabled = !getVoiceSettings().enabled;
+    saveVoiceSettings({ enabled: nextEnabled });
+    setVoiceEnabled(nextEnabled);
+    window.dispatchEvent(new CustomEvent("voice-settings-changed"));
+    emit("voice-settings-changed", { enabled: nextEnabled }).catch(() => {});
+    if (!nextEnabled) {
+      getVoiceEngine().stop();
+    }
+  }, []);
+
+  const toggleListening = useCallback(() => {
+    if (isListening) {
+      recognizerRef.current?.stop();
+      recognizerRef.current?.abort();
+      recognizerRef.current = null;
+      setIsListening(false);
+      return;
+    }
+
+    if (!sttAvailable) {
+      fsm.triggerError("Распознавание речи недоступно в этом окружении.", 3000);
+      return;
+    }
+
+    const recognizer = recognizerRef.current ?? new SpeechRecognizer();
+    recognizerRef.current = recognizer;
+    const started = recognizer.start({
+      lang: defaultSTTLanguage(),
+      interim: true,
+      continuous: false,
+      onResult: (text) => {
+        setInputText(text);
+      },
+      onError: (error) => {
+        console.warn("[MascotWindow] STT error:", error);
+        setIsListening(false);
+      },
+      onEnd: () => setIsListening(false),
+    });
+    setIsListening(started);
+  }, [isListening, sttAvailable, fsm]);
 
   const handleCommandDispatch = async (
     command: CompanionCommand
@@ -445,6 +525,7 @@ export const MascotWindow: React.FC = () => {
         const farewell = "Хорошо, скрываюсь! Нажмите на иконку в трее или горячую клавишу, чтобы вернуть меня.";
         appendToHistory("companion", farewell);
         fsm.triggerSpeech(farewell, 3000);
+        void getVoiceEngine().speakReply(farewell);
         setTimeout(async () => {
           try {
             await invoke("hide_mascot");
@@ -561,6 +642,7 @@ export const MascotWindow: React.FC = () => {
               if (res.responseText) {
                 appendToHistory("companion", res.responseText);
                 fsm.triggerSpeech(res.responseText, speechDurationForText(res.responseText));
+                void getVoiceEngine().speakReply(res.responseText);
               }
             } catch (err: any) {
               const cleanMsg = (err?.message || "Failed analyzing image.").replace(/^Error:\s*/i, "");
@@ -1003,6 +1085,28 @@ export const MascotWindow: React.FC = () => {
             </svg>
           </button>
 
+          {sttAvailable && (
+            <button
+              type="button"
+              onClick={toggleListening}
+              className={`p-1.5 rounded transition-all select-none ${
+                isListening
+                  ? "bg-[#D94848] text-white animate-pulse"
+                  : "text-neutral-400 hover:text-neutral-200 hover:bg-white/5"
+              }`}
+              title={
+                isListening
+                  ? "Слушаю... нажмите, чтобы остановить"
+                  : "Голосовой ввод"
+              }
+              aria-label="Voice input"
+            >
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 18.75a6 6 0 006-6v-1.5m-6 7.5a6 6 0 01-6-6v-1.5m6 7.5v3.75m-3.75 0h7.5M12 15.75a3 3 0 01-3-3V4.5a3 3 0 116 0v8.25a3 3 0 01-3 3z" />
+              </svg>
+            </button>
+          )}
+
           {hasActiveAnnotations && (
             <button
               type="button"
@@ -1023,13 +1127,39 @@ export const MascotWindow: React.FC = () => {
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleSendPrompt()}
             placeholder={
-              isVisionMode
+              isListening
+                ? "Слушаю..."
+                : isVisionMode
                 ? "Запрос по экрану..."
                 : "Введите команду или вопрос..."
             }
             className="flex-1 bg-transparent text-xs text-neutral-100 placeholder:text-neutral-500 outline-none font-sans"
             autoFocus
           />
+
+          <button
+            type="button"
+            onClick={toggleVoice}
+            className={`p-1.5 rounded transition-all select-none ${
+              voiceEnabled
+                ? "text-[#EBA821] hover:bg-[#EBA821]/20"
+                : "text-neutral-500 hover:text-neutral-300 hover:bg-white/5"
+            }`}
+            title={voiceEnabled ? "Голос включён (нажмите, чтобы выключить)" : "Голос выключен"}
+            aria-label="Toggle voice"
+          >
+            {voiceEnabled ? (
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15.54 8.46a5 5 0 010 7.07M19.07 4.93a10 10 0 010 14.14" />
+              </svg>
+            ) : (
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5L6 9H2v6h4l5 4V5z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M22 9l-6 6M16 9l6 6" />
+              </svg>
+            )}
+          </button>
 
           <button
             onClick={handleSendPrompt}

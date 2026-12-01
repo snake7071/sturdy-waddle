@@ -27,6 +27,11 @@ async-trait = "0.1"
 base64 = "0.22"
 xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tauri-plugin-dialog = "2"
+reqwest = { version = "0.13", features = ["stream", "json"] }
+futures-util = "0.3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rodio = { version = "0.21", default-features = false, features = ["playback", "wav", "mp3"] }
 
 [profile.release]
 codegen-units = 1

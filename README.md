@@ -26,6 +26,7 @@
   - [Dashboard](#7-dashboard)
   - [Husk Mode IPC](#8-husk-mode-ipc)
   - [Security, Permissions & Privacy](#9-security-permissions--privacy)
+  - [Voice (TTS & Dictation)](#10-voice-tts--dictation)
 - [System Architecture](#system-architecture)
 - [Application Windows](#application-windows)
 - [Repository Structure](#repository-structure)
@@ -153,6 +154,26 @@ See [Husk Mode IPC Protocol](#husk-mode-ipc-protocol) for the JSON payload.
 - **Privacy redaction** (`sanitizer.ts`): before any prompt is sent to an LLM, it is scrubbed of API keys (Google/OpenAI/Anthropic/GitHub/AWS), bearer tokens, JWTs, sensitive environment-variable assignments, database connection strings, SSH private keys, and user home directory paths.
 - **Hyprland integration** (`ensure_hyprland_rules`): on Linux Wayland/Hyprland, the app auto-appends floating/pinned/no-shadow window rules for the mascot, dashboard, and overlay windows, and reloads the config.
 
+### 10. Voice (TTS & Dictation)
+
+The dashboard's **Голоса** tab is a voice library: installed voices, a narrator catalog, character voices and import.
+
+- **Piper narrators** (default engine) — local neural TTS, fully offline. The bundled catalog lists **188 voices in 57 languages** (`rhasspy/piper-voices`); every entry has a **▶ sample you can hear before downloading**, multi-speaker models let you pick the speaker, downloads show progress and can be cancelled.
+- **Character voices (Piper + RVC)** — Piper speaks the text (any language it supports, e.g. Russian), then an **RVC** model re-voices it with a character's timbre (Hatsune Miku, anime characters…). Search community RVC models on **Hugging Face** right from the tab (a repo with several voices shows each variant; the `.index` is optional because it can be hundreds of MB), paste a repo/zip link, or drop your own `.pth` + `.index`. A setup step picks the base voice and pitch shift (with presets) and previews the result.
+  - RVC needs PyTorch, so it lives in an **optional add-on** installed with one click: an app-managed `uv` environment with Python 3.11, CPU-only torch and `infer-rvc-python` (~2 GB on disk, in `~/.local/share/companion/voice-runtime`). A long-lived worker keeps the model loaded; it is warmed up when a character voice is selected and unloaded after 10 idle minutes (it holds ~1.5–2 GB RAM while loaded).
+  - Speed on a 4-core laptop CPU: roughly real time (RTF ≈ 0.8). Replies are synthesized **sentence by sentence while the previous sentence plays**, so the first words come after ~1.5–2 s.
+- **Import anything**: drag & drop or pick files — Piper `.onnx` + `.onnx.json`, RVC `.pth` [+ `.index`], or a `.zip` with either (as distributed on weights.gg / voice-models.com) — or paste a direct link.
+- **Playback** happens natively in Rust (`rodio`: ALSA/PipeWire, WASAPI, CoreAudio) — no external player and no dependency on WebKitGTK's GStreamer plugins. The mascot's *talking* animation lasts exactly as long as the audio; `Esc` or the speaker toggle stops it. The audio device is released after 30 s of silence.
+- **Fallbacks**: the offline OS voice (`espeak-ng`/`spd-say`, `say`, SAPI) and the WebView's Web Speech voice are used when the library can't produce audio.
+- **Dictation (STT)**: a `SpeechRecognizer` wrapper around the WebView's `SpeechRecognition` API, exposed as a mic button that fills the chat input. Availability is platform-dependent (Chromium-based WebViews such as Windows WebView2 support it; WebKitGTK on Linux generally does not). Native offline recognition (whisper.cpp / sherpa-onnx + wake-word) is the planned next step.
+
+> **Quick start:** Dashboard → **Голоса** → **Установить Piper** (engine + Russian voice «Ирина», ~85 MB).
+> For a character: **Персонажи** → **Установить** the add-on → search e.g. `Hatsune Miku` → install a variant →
+> pick the base voice and pitch → **Сохранить и выбрать**.
+>
+> Character voice models are made by third parties — respect their licenses, and only clone real people's voices
+> with their consent. Set `COMPANION_VOICE_DEBUG=1` to log RVC conversion times.
+
 ---
 
 ## System Architecture
@@ -260,6 +281,15 @@ companion/
 │   │   ├── commands.ts         # CompanionCommand union & command contracts
 │   │   ├── annotations.ts      # Annotation shapes & normalization
 │   │   └── avatar.ts           # AvatarManifest schema
+│   ├── voice/                  # Speech subsystem
+│   │   ├── settings.ts         # Voice settings (localStorage)
+│   │   ├── tts.ts              # Voice library / system / Web Speech providers
+│   │   ├── registry.ts         # Voice library API (Piper, RVC, Hugging Face, downloads)
+│   │   ├── player.ts           # Native playback bridge (voice_play / voice_stop)
+│   │   ├── stt.ts              # SpeechRecognition dictation wrapper
+│   │   ├── engine.ts           # VoiceEngine (chunking, fallback, state)
+│   │   ├── piper-catalog.json  # Embedded Piper voice catalog (188 voices)
+│   │   └── index.ts            # Public exports
 │   ├── App.tsx                 # Multi-window entry router
 │   ├── App.css
 │   ├── main.tsx                # React entrypoint
@@ -277,6 +307,14 @@ companion/
 │   │   │   └── vision.rs       # Screen capture (xcap + image)
 │   │   ├── husk/mod.rs         # Husk IPC listener (socket/pipe)
 │   │   ├── ipc/mod.rs          # Tauri command handlers & AppState
+│   │   ├── voice/              # Voice: Piper, RVC worker, library, downloads, native audio
+│   │   │   ├── mod.rs          #   OS TTS fallback (espeak/say/SAPI), Piper setup
+│   │   │   ├── registry.rs     #   Voice library, import, Hugging Face search/install
+│   │   │   ├── piper.rs        #   Piper synthesis + model metadata
+│   │   │   ├── rvc.rs          #   Character-voice runtime (uv + torch CPU) and worker
+│   │   │   ├── rvc_worker.py   #   RVC inference worker (JSON lines)
+│   │   │   ├── audio.rs        #   Native playback (rodio)
+│   │   │   └── download.rs     #   Downloads with progress/cancel
 │   │   ├── lib.rs              # Bootstrap, tray, shortcuts, overlay, Hyprland rules
 │   │   └── main.rs             # Binary entry point
 │   ├── build.rs
@@ -498,6 +536,11 @@ Runtime settings live in `localStorage` (the Rust core stores only the memory da
 | `companion_shortcuts` | JSON map of global shortcuts |
 | `companion_mascot_scale` | Mascot scale (0.5–3.0) |
 | `companion_temperature` / `companion_max_output_tokens` | Advanced generation settings |
+| `companion_voice_enabled` | Master voice switch (`true`/`false`) |
+| `companion_voice_autospeak` | Speak replies automatically |
+| `companion_voice_provider` | `piper` \| `web-speech` \| `system` |
+| `companion_voice_uri` | Selected voice id (`piper-…` / `rvc-…` from the voice library, or a Web Speech voice URI) |
+| `companion_voice_rate` / `companion_voice_pitch` / `companion_voice_volume` | Speech rate, pitch, volume |
 | `companion_chat_history` | Recent chat turns (sliding window) |
 | `installed_avatars` / `active_avatar_id` | Avatar metadata cache (full assets in IndexedDB) |
 

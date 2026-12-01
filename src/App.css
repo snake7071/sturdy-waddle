@@ -27,3 +27,15 @@ body,
   animation: sao-draw-fade-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transform-origin: center;
 }
+
+/* Native <select> in WebKitGTK follows the (light) GTK theme: white box with
+   light text on our dark UI. Force a dark scheme so selects stay readable. */
+select {
+  color-scheme: dark;
+  background-color: #0f1117;
+  color: #e5e5e5;
+}
+select option {
+  background-color: #0f1117;
+  color: #e5e5e5;
+}

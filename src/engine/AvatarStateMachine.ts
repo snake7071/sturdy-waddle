@@ -131,6 +131,30 @@ export class AvatarStateMachine {
   }
 
   /**
+   * Voice playback started: keep the "talking" sprite for as long as audio plays
+   * (cancels the text-length based timer from triggerSpeech).
+   */
+  public startVoice(): void {
+    if (this.currentState === "error" || this.currentState === "needs_approval" || this.context.isDragging) {
+      return;
+    }
+    if (this.speechTimeout) {
+      clearTimeout(this.speechTimeout);
+      this.speechTimeout = null;
+    }
+    if (this.currentState !== "talking") {
+      this.transition("talking");
+    }
+  }
+
+  /** Voice playback ended: return to the resting sprite, keeping the bubble text. */
+  public stopVoice(): void {
+    if (this.currentState === "talking") {
+      this.transition(this.getRestingState());
+    }
+  }
+
+  /**
    * Window perching transition
    */
   public setPerched(targetTitle: string): void {
