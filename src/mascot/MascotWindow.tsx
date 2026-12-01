@@ -690,13 +690,41 @@ export const MascotWindow: React.FC = () => {
       e.button === 0 &&
       (target.tagName === "CANVAS" ||
         target.tagName === "IMG" ||
-        target.dataset.tauriDragRegion !== undefined ||
-        target.closest("[data-tauri-drag-region]"))
+        target.closest("[data-drag-handle]"))
     ) {
+      // Own drag handles (not data-tauri-drag-region): Tauri's built-in handler
+      // would call startDragging, which doesn't apply to a layer surface.
       fsm.setDragging(true);
       try {
-        const appWindow = getCurrentWindow();
-        await appWindow.startDragging();
+        // Hyprland layer mode: Rust follows the global cursor until mouse-up.
+        const layered = await invoke<boolean>("mascot_begin_drag", {
+          grabX: e.clientX,
+          grabY: e.clientY,
+        }).catch(() => false);
+        if (layered) {
+          // Ends on button release. Wayland's implicit grab keeps delivering
+          // pointer events to us while the button is held, even off the sprite.
+          await new Promise<void>((resolve) => {
+            const finish = () => {
+              window.removeEventListener("mouseup", finish, true);
+              window.removeEventListener("pointerup", finish, true);
+              window.removeEventListener("pointercancel", finish, true);
+              window.removeEventListener("mousemove", onMove, true);
+              resolve();
+            };
+            // Safety net if the release was missed: a move with no buttons held.
+            const onMove = (ev: MouseEvent) => {
+              if ((ev.buttons & 1) === 0) finish();
+            };
+            window.addEventListener("mouseup", finish, true);
+            window.addEventListener("pointerup", finish, true);
+            window.addEventListener("pointercancel", finish, true);
+            window.addEventListener("mousemove", onMove, true);
+          });
+          await invoke("mascot_end_drag").catch(() => {});
+        } else {
+          await getCurrentWindow().startDragging();
+        }
       } catch (err) {
         console.warn("[MascotWindow] Drag error:", err);
       } finally {
@@ -936,7 +964,7 @@ export const MascotWindow: React.FC = () => {
       <div
         ref={spriteRef}
         className="shrink-0 relative pointer-events-auto z-10"
-        data-tauri-drag-region
+        data-drag-handle
         data-hitbox="sprite"
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1371,21 +1399,34 @@ export const MascotWindow: React.FC = () => {
     </div>
 
       {/* =========================================================================
-          Size Popover — lives outside the scaled layer and is pinned under the
-          sprite's feet (the resize anchor), so it neither grows nor moves while
-          the user drags the slider.
+          Size Popover — lives outside the scaled layer and is pinned just above
+          the sprite's feet (the resize anchor), so it neither grows nor moves
+          while the user drags the slider, and stays inside the window at any size.
           ========================================================================= */}
       {isSizeOpen && (
         <div
           data-hitbox
           onMouseDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          style={{ left: anchorX, top: anchorY + 6 }}
-          className="no-drag absolute -translate-x-1/2 w-[210px] px-3 py-2 bg-[#141722]/95 border border-white/15 border-t-2 border-t-[#EBA821] rounded-sm shadow-xl flex flex-col gap-1.5 pointer-events-auto select-none z-50"
+          // Above the feet (not below): always inside the window, even when the
+          // mascot stands at the bottom edge of the screen or is very small.
+          style={{ left: anchorX, top: anchorY - 8 }}
+          className="no-drag absolute -translate-x-1/2 -translate-y-full w-[210px] px-3 py-2 bg-[#141722]/95 border border-white/15 border-t-2 border-t-[#EBA821] rounded-sm shadow-xl flex flex-col gap-1.5 pointer-events-auto select-none z-50"
         >
           <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-neutral-400">
             <span>Размер</span>
-            <span className="text-neutral-100 font-bold">{Math.round(mascotScale * 100)}%</span>
+            <span className="flex items-center gap-2">
+              <span className="text-neutral-100 font-bold">{Math.round(mascotScale * 100)}%</span>
+              <button
+                type="button"
+                onClick={() => setIsSizeOpen(false)}
+                className="text-neutral-500 hover:text-neutral-200 text-xs leading-none"
+                title="Закрыть (Esc)"
+                aria-label="Close size controls"
+              >
+                ✕
+              </button>
+            </span>
           </div>
           <div className="flex items-center gap-2">
             <button

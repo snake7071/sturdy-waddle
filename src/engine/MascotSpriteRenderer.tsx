@@ -96,7 +96,7 @@ export const MascotSpriteRenderer: React.FC<MascotSpriteRendererProps> = ({ stat
 
   return (
     <div
-      data-tauri-drag-region
+      data-drag-handle
       className={`relative select-none pointer-events-auto flex items-center justify-center ${
         isCurrentGif ? "mascot-anim-gif" : animationClass
       }`}
@@ -109,7 +109,7 @@ export const MascotSpriteRenderer: React.FC<MascotSpriteRendererProps> = ({ stat
       <img
         src={activeSpriteUrl}
         alt={manifest.name}
-        data-tauri-drag-region
+        data-drag-handle
         draggable={false}
         className="w-full h-full object-contain pointer-events-auto select-none cursor-grab active:cursor-grabbing"
         style={{

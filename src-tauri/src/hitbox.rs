@@ -141,8 +141,12 @@ pub fn viewport_supported() -> bool {
 /// Resizes/moves the mascot window to `viewport` (logical px, stage coordinates).
 /// `anchor_x/anchor_y` is the stage point that must not move on screen if the
 /// stage geometry changed since the last call (mascot rescaled).
-/// Returns `false` when the platform can't do it — the frontend then keeps the
-/// full-stage window and relies on the input region alone.
+///
+/// Returns how the window is managed:
+/// * `"viewport"` — the window now matches `viewport`; offset the stage by it;
+/// * `"stage"` — layer-shell mode: the window always shows the whole stage and
+///   never moves while content changes (clicks pass via the input region);
+/// * `"unsupported"` — can't move/resize: keep the full stage, input region only.
 #[tauri::command]
 pub async fn set_mascot_viewport(
     window: WebviewWindow,
@@ -152,9 +156,13 @@ pub async fn set_mascot_viewport(
     anchor_x: f64,
     anchor_y: f64,
     state: tauri::State<'_, ViewportState>,
-) -> Result<bool, String> {
+) -> Result<String, String> {
+    if crate::layer::active() {
+        crate::layer::set_stage(&window, stage_w, stage_h, anchor_x, anchor_y);
+        return Ok("stage".into());
+    }
     if !viewport_supported() {
-        return Ok(false);
+        return Ok("unsupported".into());
     }
     if !(viewport.w >= 1.0 && viewport.h >= 1.0) {
         return Err("empty viewport".into());
@@ -184,7 +192,7 @@ pub async fn set_mascot_viewport(
         track.viewport = Some(viewport);
         track.anchor = Some((anchor_x, anchor_y));
     }
-    Ok(applied)
+    Ok(if applied { "viewport" } else { "unsupported" }.into())
 }
 
 /// X11 / Windows / macOS: the app can position its own window.

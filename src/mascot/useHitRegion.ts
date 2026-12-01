@@ -191,6 +191,8 @@ function sameRects(a: HitRect[] | null, b: HitRect[]): boolean {
 const VIEWPORT_PAD = 0;
 /** Viewport edges snap outward to this grid (px). */
 const VIEWPORT_GRID = 1;
+/** Minimum layer-surface width (must match layer::MIN_WIDTH in Rust). */
+const LAYER_MIN_WIDTH = 300;
 /** Shrinking waits this long for the layout to settle (growing is immediate). */
 const SHRINK_DELAY_MS = 350;
 
@@ -273,6 +275,10 @@ export function useHitRegion(rootRef: RefObject<HTMLElement | null>, geometry: S
 
     // Viewport state. `offset` is what the DOM currently shows (stage → window).
     let viewportMode = true;
+    // Layer-shell mode (Hyprland): the window is the whole stage and never moves;
+    // only stage size changes (rescale) are reported.
+    let stageMode = false;
+    let reportedStage = "";
     let applied: HitRect | null = null;
     let appliedStage = { w: 0, h: 0 };
     let appliedAt = 0;
@@ -293,7 +299,7 @@ export function useHitRegion(rootRef: RefObject<HTMLElement | null>, geometry: S
       }
       const { stageW: w, stageH: h, anchorX, anchorY } = stageRef.current;
       try {
-        const ok = await invoke<boolean>("set_mascot_viewport", {
+        const mode = await invoke<string>("set_mascot_viewport", {
           viewport: vp,
           stageW: w,
           stageH: h,
@@ -301,7 +307,13 @@ export function useHitRegion(rootRef: RefObject<HTMLElement | null>, geometry: S
           anchorY,
         });
         if (disposed) return;
-        if (ok) {
+        if (mode === "stage") {
+          stageMode = true;
+          reportedStage = `${w}x${h}@${anchorX},${anchorY}`;
+          applied = null;
+          // The layer surface is at least LAYER_MIN_WIDTH wide; centre the stage in it.
+          setOffset(-Math.max(0, LAYER_MIN_WIDTH - w) / 2, 0);
+        } else if (mode === "viewport") {
           applied = vp;
           appliedStage = { w, h };
           appliedAt = performance.now();
@@ -320,6 +332,13 @@ export function useHitRegion(rootRef: RefObject<HTMLElement | null>, geometry: S
 
     const updateViewport = async (rects: HitRect[]) => {
       if (!viewportMode) return;
+      if (stageMode) {
+        const { stageW: w, stageH: h, anchorX, anchorY } = stageRef.current;
+        if (`${w}x${h}@${anchorX},${anchorY}` !== reportedStage) {
+          await applyViewport({ x: 0, y: 0, w, h });
+        }
+        return;
+      }
       const { stageW: w, stageH: h } = stageRef.current;
       const target = viewportFor(rects, offset);
       if (!target) return;

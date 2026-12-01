@@ -15,6 +15,7 @@
         "label": "mascot",
         "title": "Companion Mascot",
         "url": "index.html?window=mascot",
+        "visible": false,
         "width": 380,
         "height": 620,
         "resizable": true,

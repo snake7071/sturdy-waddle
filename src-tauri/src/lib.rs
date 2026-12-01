@@ -4,6 +4,7 @@
 pub mod brain;
 pub mod hands;
 pub mod hitbox;
+pub mod layer;
 pub mod husk;
 pub mod ipc;
 pub mod voice;
@@ -201,7 +202,7 @@ fn set_mascot_scale(app: tauri::AppHandle, scale: f64) -> Result<(), String> {
     // Where the app can move/resize its window, the mascot frontend fits the
     // window to its content (hitbox::set_mascot_viewport) as soon as it gets the
     // event below. Otherwise grow the window to the full stage.
-    if !hitbox::viewport_supported() {
+    if !hitbox::viewport_supported() && !layer::active() {
         // Must match STAGE_W/STAGE_H in src/mascot/scale.ts.
         let width = (380.0 * clamped_scale).round();
         let height = (620.0 * clamped_scale).round();
@@ -254,6 +255,12 @@ hl.window_rule({match = {class = "^(companion)$", title = "^(Companion Mascot)$"
             // The mascot window is resized/moved to fit its content; animating that reads as jitter.
             companion_rules.push_str(r#"
 hl.window_rule({match = {class = "^(companion)$", title = "^(Companion Mascot)$" }, no_anim = true})
+"#);
+        }
+        if !existing.contains("companion-mascot") {
+            // On Hyprland the mascot is a layer surface: no open/close animation.
+            companion_rules.push_str(r#"
+hl.layer_rule({match = {namespace = "^(companion-mascot)$" }, no_anim = true})
 "#);
         }
         if !existing.contains("Screen Annotation Overlay") {
@@ -418,11 +425,17 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             ensure_hyprland_rules();
 
+            // The mascot starts hidden (tauri.conf.json) so that, on Hyprland, it can
+            // become a layer surface before it is first shown (see layer.rs).
             if let Some(mascot) = app.get_webview_window("mascot") {
                 let _ = mascot.set_size(tauri::Size::Logical(tauri::LogicalSize {
                     width: 380.0,
                     height: 620.0,
                 }));
+                if layer::init(&mascot, 380.0, 620.0) {
+                    eprintln!("[layer] mascot runs as a layer surface");
+                }
+                let _ = mascot.show();
             }
 
             // 4. Hook close request on dashboard window so it hides instead of destroying
@@ -579,6 +592,8 @@ pub fn run() {
             voice::rvc::voice_runtime_remove,
             hitbox::set_hit_region,
             hitbox::set_mascot_viewport,
+            layer::mascot_begin_drag,
+            layer::mascot_end_drag,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
