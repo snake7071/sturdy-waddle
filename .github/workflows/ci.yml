@@ -67,7 +67,9 @@ jobs:
             libwayland-dev \
             libegl-dev \
             libgbm-dev \
-            libdrm-dev
+            libdrm-dev \
+            libasound2-dev \
+            libgtk-layer-shell-dev
 
       - name: Install Node dependencies
         run: npm ci || npm install
@@ -91,6 +93,19 @@ jobs:
           fi
 
       - name: Build Tauri Desktop Application
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! npx tauri build 2>&1 | tee tauri-build.log; then
+            summary=$(grep -E "^error(\[E[0-9]+\])?:|^ *--> |panicked at|failed to run|Error |error:|Failed|not found|No such file" tauri-build.log | grep -v "^warning" | head -80 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=tauri build failed on ${{ matrix.platform }}::${summary}"
+            exit 1
+          fi
+
+      # Draft GitHub release only for version tags (v*); regular pushes just build and upload artifacts.
+      - name: Build & publish release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
