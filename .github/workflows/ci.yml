@@ -31,12 +31,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
           cache: "npm"
 
       - name: Install Rust toolchain
@@ -79,7 +79,16 @@ jobs:
         run: npm run build
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --manifest-path src-tauri/Cargo.toml 2>&1 | tee rust-test.log; then
+            # Surface the actual compiler errors / failing tests as one annotation, so the
+            # cause is visible on the run summary without opening the full log.
+            summary=$(grep -E "^error(\[E[0-9]+\])?:|^ *--> |^warning: unused|panicked at|^---- |^test .*FAILED|signal: |process didn't exit|^failures:|^    [a-z_:]+$|assertion" rust-test.log | head -80 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test failed on ${{ matrix.platform }}::${summary}"
+            exit 1
+          fi
 
       - name: Build Tauri Desktop Application
         uses: tauri-apps/tauri-action@v0

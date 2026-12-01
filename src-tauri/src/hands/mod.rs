@@ -1004,8 +1004,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_permission_mode_safe_blocks_execute_shell() {
+        // Uses the native controller of the current OS (sh / PowerShell / zsh).
         let store = Arc::new(MemoryStore::new(":memory:").expect("sqlite in-memory"));
-        let ctrl = LinuxOsController::new(store);
+        let ctrl = create_os_controller(store);
 
         // Default is Ask
         assert_eq!(ctrl.get_permission_mode(), PermissionMode::Ask);
