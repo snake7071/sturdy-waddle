@@ -7,6 +7,7 @@ pub mod hitbox;
 pub mod layer;
 pub mod husk;
 pub mod ipc;
+pub mod secrets;
 pub mod voice;
 
 use brain::MemoryStore;
@@ -539,6 +540,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            secrets::secret_get,
+            secrets::secret_set,
             ipc::get_system_context,
             ipc::refresh_system_index,
             ipc::get_active_window,

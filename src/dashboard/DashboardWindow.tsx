@@ -11,6 +11,7 @@ import { AvatarManager, DEFAULT_AVATAR_ID } from "../engine/AvatarManager";
 import { AvatarManifest } from "../types/avatar";
 import { UnifiedBrain, AIProvider } from "../brain";
 import { DEFAULT_PERSONA } from "../brain/common";
+import { getSecret, setSecret } from "../brain/secrets";
 import { PermissionMode } from "../types/commands";
 import { VoicesTab } from "./voices/VoicesTab";
 import {
@@ -50,7 +51,8 @@ export const DashboardWindow: React.FC = () => {
   });
 
   // Google Gemini State
-  const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem("gemini_api_key") || "");
+  // API keys are loaded asynchronously from the OS credential store (see src/brain/secrets.ts).
+  const [geminiApiKey, setGeminiApiKey] = useState("");
   const [geminiModelName, setGeminiModelName] = useState(() => {
     let saved = localStorage.getItem("gemini_model_name");
     if (!saved || saved.includes("2.0") || saved.includes("2.5")) {
@@ -68,7 +70,20 @@ export const DashboardWindow: React.FC = () => {
   const [showGeminiKey, setShowGeminiKey] = useState(false);
 
   // DeepSeek State
-  const [deepseekApiKey, setDeepseekApiKey] = useState(() => localStorage.getItem("deepseek_api_key") || "");
+  const [deepseekApiKey, setDeepseekApiKey] = useState("");
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [g, d] = await Promise.all([getSecret("gemini_api_key"), getSecret("deepseek_api_key")]);
+      if (!cancelled) {
+        setGeminiApiKey(g);
+        setDeepseekApiKey(d);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [deepseekModelName, setDeepseekModelName] = useState(() => localStorage.getItem("deepseek_model_name") || "deepseek-chat");
   const [deepseekBaseUrl, setDeepseekBaseUrl] = useState(() => localStorage.getItem("deepseek_base_url") || "https://api.deepseek.com");
   const [showDeepseekKey, setShowDeepseekKey] = useState(false);
@@ -390,11 +405,13 @@ export const DashboardWindow: React.FC = () => {
   };
 
   const handleSaveSettings = async () => {
+    const keyBackends = await Promise.all([
+      setSecret("gemini_api_key", geminiApiKey),
+      setSecret("deepseek_api_key", deepseekApiKey),
+    ]);
     localStorage.setItem("ai_provider", provider);
-    localStorage.setItem("gemini_api_key", geminiApiKey);
     localStorage.setItem("gemini_model_name", geminiModelName);
     localStorage.setItem("gemini_thinking_budget", geminiThinkingBudget.toString());
-    localStorage.setItem("deepseek_api_key", deepseekApiKey);
     localStorage.setItem("deepseek_model_name", deepseekModelName);
     localStorage.setItem("deepseek_base_url", deepseekBaseUrl);
     localStorage.setItem("companion_user_name", userName);
@@ -436,7 +453,11 @@ export const DashboardWindow: React.FC = () => {
       window.dispatchEvent(new CustomEvent("ai-settings-changed", { detail: { provider } }));
     }
 
-    setSavedStatus("Параметры успешно сохранены в системный реестр.");
+    setSavedStatus(
+      keyBackends.every((b) => b === "os")
+        ? "Параметры сохранены. API-ключи — в системном хранилище паролей."
+        : "Параметры сохранены. Системное хранилище паролей недоступно — ключи сохранены в localStorage."
+    );
     setTimeout(() => setSavedStatus(""), 3500);
   };
 

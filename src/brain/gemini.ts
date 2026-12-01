@@ -10,6 +10,7 @@ import { CompanionCommand, PermissionMode } from "../types/commands";
 import { getFilteredGeminiTools } from "./tools";
 import { BrainProvider, CommandExecutor, SendPromptResult } from "./provider";
 import { getTemperature, getMaxOutputTokens } from "./settings";
+import { getSecret } from "./secrets";
 import {
   ChatLogMessage,
   ConversationMemory,
@@ -236,12 +237,12 @@ export class GeminiBrain implements BrainProvider {
 
   /**
    * Dynamic getter that resolves the Gemini client on demand.
-   * Priority: localStorage.getItem("gemini_api_key") -> import.meta.env.VITE_GEMINI_API_KEY
+   * Priority: OS credential store -> VITE_GEMINI_API_KEY (dev builds only, so release
+   * bundles never embed a key).
    */
-  public getGeminiClient(): GoogleGenAI {
-    const localKey = typeof window !== "undefined" ? localStorage.getItem("gemini_api_key") : null;
-    const envKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
-    const apiKey = (localKey && localKey.trim()) || (envKey && envKey.trim()) || "";
+  public async getGeminiClient(): Promise<GoogleGenAI> {
+    const envKey = import.meta.env.DEV ? (import.meta.env.VITE_GEMINI_API_KEY as string | undefined) : "";
+    const apiKey = (await getSecret("gemini_api_key")) || (envKey || "").trim();
 
     if (!apiKey) {
       throw new Error("Gemini API key is missing. Click the settings gear to add it.");
@@ -260,7 +261,7 @@ export class GeminiBrain implements BrainProvider {
     commandExecutor?: CommandExecutor,
     onThinking?: (thoughtText: string) => void
   ): Promise<SendPromptResult> {
-    const ai = this.getGeminiClient();
+    const ai = await this.getGeminiClient();
     const sanitizedPrompt = sanitizeForLLM(rawPrompt);
 
     // Finish a compaction started after the previous reply (normally already done).

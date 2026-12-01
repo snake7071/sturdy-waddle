@@ -32,6 +32,7 @@ reqwest = { version = "0.13", features = ["stream", "json"] }
 futures-util = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rodio = { version = "0.21", default-features = false, features = ["playback", "wav", "mp3"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"

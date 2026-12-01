@@ -160,7 +160,7 @@ See [Husk Mode IPC Protocol](#husk-mode-ipc-protocol) for the JSON payload.
 
 - **Permission modes** gate shell execution and destructive actions (see [Permission Modes](#permission-modes)).
 - **Privacy redaction** (`sanitizer.ts`): it scrubs API keys (Google, OpenAI-style `sk-…` including DeepSeek, Anthropic, Groq, GitHub, AWS), bearer tokens, JWTs, sensitive environment-variable assignments, passwords stated in text ("пароль: …"), database connection strings, SSH private keys, and user home directory paths. It applies to every text that leaves the machine: the prompt, the restored chat history, tool output and recalled memory. Screenshots are not redacted.
-- API keys are never broadcast between windows; the `ai-settings-changed` event carries only the provider.
+- API keys live in the OS credential store, not in plain-text `localStorage`, and are never broadcast between windows (the `ai-settings-changed` event carries only the provider).
 - The DeepSeek base URL must be `https://` (plain `http://` is allowed only for localhost), because the API key is sent to it.
 - The Husk socket is created with `0600` permissions.
 - **Hyprland integration** (`ensure_hyprland_rules`): on Linux Wayland/Hyprland, the app auto-appends floating/pinned/no-shadow window rules for the mascot, dashboard, and overlay windows, and reloads the config.
@@ -428,9 +428,11 @@ Bundles (`.deb`, `.AppImage`, `.msi`, `.exe`, `.dmg`, `.app`) are produced in `s
 4. Pick a model (and, for Gemini, a thinking budget; for DeepSeek, optionally a Base URL for a reverse proxy/gateway).
 5. Click **PING AI SERVER** to measure latency, then **SAVE & APPLY CHANGES** — settings apply immediately without restarting.
 
-### Option B: Environment variables (fallback)
+API keys are stored in the **OS credential store**: Secret Service (gnome-keyring / KWallet) on Linux, Keychain on macOS, Credential Manager on Windows. They are stored under the service name `com.opensource.companion`. Keys saved by older versions in `localStorage` are moved there automatically on first use. If no credential store is available (e.g. a bare window manager without a keyring daemon), keys fall back to `localStorage` and the Dashboard says so when you save.
 
-The brain resolves API keys with this priority: `localStorage` → `import.meta.env` (`VITE_*`). Create a `.env` file in the project root to provide fallback keys:
+### Option B: Environment variables (development only)
+
+In `npm run dev` / `npm run tauri dev`, a key from `.env` is used when none is saved in the Dashboard. Release builds ignore `.env`, so keys are never compiled into the bundle:
 
 ```env
 # Google Gemini API Key (fallback)
@@ -534,7 +536,7 @@ Runtime settings live in `localStorage` (the Rust core stores only the memory da
 | Key | Meaning |
 | --- | --- |
 | `ai_provider` | `gemini` \| `deepseek` |
-| `gemini_api_key` / `deepseek_api_key` | Provider API keys (with `VITE_*` env fallback) |
+| `gemini_api_key` / `deepseek_api_key` | Only a fallback when no OS credential store exists; normally keys live in the OS store (see [AI Provider Configuration](#ai-provider-configuration)) |
 | `gemini_model_name` / `deepseek_model_name` | Selected model |
 | `gemini_thinking_budget` | Gemini CoT thinking budget |
 | `deepseek_base_url` | DeepSeek API base URL |

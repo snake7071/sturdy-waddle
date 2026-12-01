@@ -10,6 +10,7 @@ import { CompanionCommand, PermissionMode } from "../types/commands";
 import { getFilteredOpenAITools } from "./tools";
 import { BrainProvider, CommandExecutor, SendPromptResult } from "./provider";
 import { getTemperature, getMaxOutputTokens } from "./settings";
+import { getSecret } from "./secrets";
 import {
   ChatLogMessage,
   ConversationMemory,
@@ -144,10 +145,10 @@ export class DeepSeekBrain implements BrainProvider {
     this.config.systemProfile = profile;
   }
 
-  public getApiKey(): string {
-    const localKey = typeof window !== "undefined" ? localStorage.getItem("deepseek_api_key") : null;
-    const envKey = (import.meta as any).env?.VITE_DEEPSEEK_API_KEY;
-    const apiKey = (localKey && localKey.trim()) || (envKey && envKey.trim()) || "";
+  public async getApiKey(): Promise<string> {
+    // The .env fallback is for `npm run dev` only, so release bundles never embed a key.
+    const envKey = import.meta.env.DEV ? (import.meta.env.VITE_DEEPSEEK_API_KEY as string | undefined) : "";
+    const apiKey = (await getSecret("deepseek_api_key")) || (envKey || "").trim();
 
     if (!apiKey) {
       throw new Error("DeepSeek API key is missing. Open settings to add it.");
@@ -213,7 +214,7 @@ export class DeepSeekBrain implements BrainProvider {
     commandExecutor?: CommandExecutor,
     onThinking?: (thoughtText: string) => void
   ): Promise<SendPromptResult> {
-    const apiKey = this.getApiKey();
+    const apiKey = await this.getApiKey();
     const model = this.getModelName();
     const baseUrl = this.getBaseUrl();
     const isReasoner = model.includes("reasoner");

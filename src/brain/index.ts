@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { BrainProvider, CommandExecutor, SendPromptResult } from "./provider";
 import { PermissionMode } from "../types/commands";
 import { ChatLogMessage, SystemProfile } from "./common";
+import { invalidateSecretCache } from "./secrets";
 
 export * from "./provider";
 export type { PermissionMode, SystemProfile };
@@ -55,6 +56,7 @@ export class UnifiedBrain implements BrainProvider {
       this.unlistenPromise = listen<{ provider?: AIProvider }>(
         "ai-settings-changed",
         (event) => {
+          invalidateSecretCache();
           if (event.payload?.provider) {
             console.log("[UnifiedBrain] Switched AI provider on-the-fly to:", event.payload.provider);
             this.activeProvider = event.payload.provider;
@@ -76,6 +78,7 @@ export class UnifiedBrain implements BrainProvider {
 
       // Local CustomEvent listener for same-window updates
       window.addEventListener("ai-settings-changed", ((e: CustomEvent) => {
+        invalidateSecretCache();
         if (e.detail?.provider) {
           this.activeProvider = e.detail.provider;
         } else {
